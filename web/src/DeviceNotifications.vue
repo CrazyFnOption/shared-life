@@ -125,6 +125,7 @@ onUnmounted(()=>{invalidate();window.removeEventListener('online',connectionChan
    <p class="form-note">关闭仅影响本设备，不会更改浏览器的授权设置。登记有效不代表手机已显示系统通知，实际送达仍取决于设备与系统设置。</p>
    <details class="settings-disclosure device-diagnostics"><summary>本机通知信息</summary><p class="form-note">可复制版本、授权和短指纹用于核对；不含完整端点、密钥、身份或提醒正文。</p><pre class="device-summary">{{ deviceSummary }}</pre><div class="action-row"><button class="subtle" @click="loadLocal" :disabled="busy">重新核对</button><button class="subtle" @click="copyDeviceSummary">复制摘要</button></div></details>
   </section>
+  <slot name="calendar" />
   <section class="device-section" aria-label="服务端通知处理"><h3>服务端通知处理</h3><p v-if="settings" class="device-delivery">账号有 {{ settings.notification_pending??0 }} 项通知待处理或结果待确认<span v-if="settings.notification_uncertain">，其中 {{ settings.notification_uncertain }} 项提交结果待确认</span></p><p class="form-note">服务端处理或提交成功不代表手机已显示系统通知。仍可打开应用查看和处理相关内容。</p></section>
   <section v-if="settings?.automation_paused" class="device-section"><h3>自动化已暂停</h3><p class="notice">服务端恢复后自动化已暂停，需管理员核对后恢复。开启通知不会解除暂停。</p></section>
  </section></div>

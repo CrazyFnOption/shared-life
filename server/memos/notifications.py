@@ -37,7 +37,11 @@ def valid(db,outbox,*,include_ignored=False,for_delivery=True):
     if not rule or event['rule_signature']!=signature(rule,recurrence,schedule):return False
     from .lifecycle import event_is_archived
     if event_is_archived(record,event,rule):return False
-    if not rule['all_members'] and event['user_id'] not in rule['recipient_ids']:return False
+    from . import rotation
+    state_rotation=rotation.metadata(db,record['id'],outbox['family_id'])
+    owner=rotation.recipient_for(db,state_rotation,event['occurrence'])
+    if owner is not None and owner!=event['user_id']:return False
+    if owner is None and (event['nudged_at'] or not rule['all_members'] and event['user_id'] not in rule['recipient_ids']):return False
     if not include_ignored and db.execute('SELECT 1 FROM memo_message_ignores WHERE user_id=? AND event_id=? AND source_restore_id=?',(outbox['user_id'],message_identity(event),state['restore_id'])).fetchone():return False
     return True
 
@@ -66,7 +70,7 @@ def payload(db,outbox):
     when=local_time(event['delivery_at'] or event['occurrence']).strftime('%m月%d日 %H:%M')
     summary=preview_text(record['body_markdown'])
     params={'notification':outbox['id'],'scope':outbox['source_scope'],'family_id':outbox['family_id'] or 'none','user_id':outbox['user_id'],'restore_id':outbox['source_restore_id'],'relation_epoch':outbox['relation_epoch'] or 0}
-    return {'title':' '.join(record['title'].split())[:200],'body':when+(' · '+summary if summary else ''),'url':'/?'+urlencode(params)}
+    return {'title':' '.join(record['title'].split())[:200],'body':('对方提醒你 · ' if event['nudged_at'] else '')+when+(' · '+summary if summary else ''),'url':'/?'+urlencode(params)}
 
 
 def cancel_invalid(db,memo_id):
@@ -88,10 +92,16 @@ def resolve(db,user_id,outbox_id):
     event_id,revision=parse_message_identity(row['dedup_key'][5:])
     event=db.execute('SELECT e.*,m.completed,m.archived,m.deleted,m.archive_state_json,m.kind,m.recurrence_json,m.schedule_json,m.reminders_json FROM memo_reminder_events e JOIN memos m ON m.id=e.memo_id WHERE e.id=? AND e.user_id=? AND m.scope=? AND m.namespace=?',(event_id,user_id,src['scope'],src['family_id'] or user_id)).fetchone()
     if event and not event['deleted']:
+        from . import rotation
+        turn=rotation.metadata(db,event['memo_id'],src['family_id'])
+        owner=rotation.recipient_for(db,turn,event['occurrence'])
+        if owner is not None and owner!=user_id or event['nudged_at'] and owner is None:fail('notification_unavailable',404)
         from .lifecycle import event_is_archived
         rule=next((r for r in json.loads(event['reminders_json']) if r['id']==event['rule_id']),None)
         if event['completed'] or event['archived'] or rule and event_is_archived(event,event,rule):return {'source':src,'message':None,'notice':'本次提醒已完成或归档。'}
-        if revision!=event['delivery_revision']:return {'source':src,'message':None,'notice':'本次已推后至'+event['delivery_at']+'。'}
+        if revision!=event['delivery_revision']:
+            notice='本次提醒已更新，请查看最新消息。' if event['delivery_at']==event['occurrence'] else '本次已推后至'+event['delivery_at']+'。'
+            return {'source':src,'message':None,'notice':notice}
     if not valid(db,row,include_ignored=True,for_delivery=False):
         event=db.execute('SELECT e.status,m.completed,m.archived,m.deleted FROM memo_reminder_events e JOIN memos m ON m.id=e.memo_id WHERE e.id=? AND e.user_id=? AND m.scope=? AND m.namespace=?',(event_id,user_id,src['scope'],src['family_id'] or user_id)).fetchone()
         if event and not event['deleted'] and (event['completed'] or event['archived']):return {'source':src,'message':None,'notice':'这条提醒对应事项已完成或归档，当前没有待处理提醒。'}

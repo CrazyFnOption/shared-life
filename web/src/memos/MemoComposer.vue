@@ -10,9 +10,10 @@ import { copyDraft } from './types'
 import { freezeQuickReminder, quickReminderAt, quickReminderLabel } from './quickReminders'
 import type { MemoAttachmentView, MemoCategoryView, MemoDraft, MemoQuickReminder } from './types'
 
-const props = withDefaults(defineProps<{ initial: MemoDraft; lockedKind?: 'memo'|'schedule'; categories: MemoCategoryView[]; saving?: boolean; error?: string; scheduleEnabled?: boolean; focusEnabled?: boolean; members?: User[]; currentUserId?: string }>(), { saving: false, error: '', scheduleEnabled: false, focusEnabled: false, members: () => [], currentUserId: '' })
+const props = withDefaults(defineProps<{ initial: MemoDraft; familyScope: boolean; lockedKind?: 'memo'|'schedule'; categories: MemoCategoryView[]; saving?: boolean; error?: string; scheduleEnabled?: boolean; focusEnabled?: boolean; members?: User[]; currentUserId?: string }>(), { saving: false, error: '', scheduleEnabled: false, focusEnabled: false, members: () => [], currentUserId: '' })
 const emit = defineEmits<{ save: [draft: MemoDraft]; cancel: []; change: [draft: MemoDraft]; 'create-category': []; 'request-attachment': [file: MemoAttachmentView] }>()
 const draft = ref(copyDraft(props.initial))
+const initialRotationFirstId=props.initial.id?props.initial.rotation_first_id:null
 const bodyTasks=ref(bindTasks(draft.value.body,draft.value.checklist_items??[]))
 const knownTasks=[...bodyTasks.value]
 const originalChecks=new Set(draft.value.checklist_checked_ids??[])
@@ -119,6 +120,11 @@ const recipientDifference=computed(()=>draft.value.reminders!.some(reminder=>rem
 function toggleDay(values:number[],day:number){const index=values.indexOf(day);if(index>=0)values.splice(index,1);else values.push(day);configureReminder()}
 function addClock(){if(clockRows.value.length>=20)return;clockRows.value.push({id:crypto.randomUUID(),clock:'09:00'});configureReminder()}
 function removeClock(id:string){if(clockRows.value.length<=1)return;clockRows.value=clockRows.value.filter(row=>row.id!==id);configureReminder()}
+function changeAssignment(event:Event){
+ const mode=(event.target as HTMLSelectElement).value
+ draft.value.rotation_first_id=mode==='rotation'?(initialRotationFirstId??props.currentUserId):null
+}
+
 function recipientsChanged(){const first=draft.value.reminders?.[0];if(first)for(const reminder of draft.value.reminders??[]){reminder.all_members=first.all_members;reminder.recipient_ids=[...first.recipient_ids]}}
 const frequencies = { once: '仅一次', daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' }
 const reminderSummary = computed(() => {
@@ -135,6 +141,7 @@ const reminderSummary = computed(() => {
   return count > 1 ? `${frequencies[reminderMode.value]} · ${count} 个时间` : frequencies[reminderMode.value]
 })
 const recipientSummary = computed(() => {
+  if(draft.value.rotation_first_id)return '两人轮值'
   if (recipientDifference.value) return '按时间设置'
   const reminder = draft.value.reminders?.[0]
   if (reminder?.all_members) return '家庭全员'
@@ -156,9 +163,17 @@ function configureReminder(){
  localError.value=''
  settingsTouched.value=true
  delete draft.value.quick_reminder
+ if(reminderMode.value==='none'||reminderMode.value==='once')draft.value.rotation_first_id=null
  if(reminderMode.value==='none'){draft.value.reminders=[];draft.value.recurrence=null;return}
  const prior=draft.value.reminders??[]
- const makeReminder=(id:string)=>{const before=prior.find(reminder=>reminder.id===id)??prior[0];return{id,mode:'absolute' as const,at:before?.at??null,offset_minutes:0,recipient_ids:before?[...before.recipient_ids]:props.currentUserId?[props.currentUserId]:[],all_members:before?.all_members??false}}
+ const makeReminder = (id: string) => {
+  const before = prior.find(reminder => reminder.id === id) ?? prior[0]
+  return {
+   id, mode: 'absolute' as const, at: before?.at ?? null, offset_minutes: 0,
+   recipient_ids: before ? [...before.recipient_ids] : props.currentUserId ? [props.currentUserId] : [],
+   all_members: before?.all_members ?? props.familyScope,
+  }
+ }
  if(reminderMode.value==='once'){draft.value.reminders=[makeReminder(prior[0]?.id??clockRows.value[0]!.id)];draft.value.recurrence=null;return}
  try{
   if(clockRows.value.some(row=>!/^([01]\d|2[0-3]):[0-5]\d$/.test(row.clock)))throw new Error('请选择提醒时间。')
@@ -262,14 +277,21 @@ function titleEnter(event: KeyboardEvent) { if (!event.isComposing && event.keyC
             </template>
             <section class="memo-clock-list" aria-label="提醒时间"><div class="memo-field-head"><span>提醒时间</span><button type="button" class="memo-text-button" :disabled="saving||clockRows.length>=20" @click="addClock">＋ 添加时间</button></div><div v-for="(row,index) in clockRows" :key="row.id" class="memo-clock-row"><div class="memo-field"><MemoTimeInput v-model="row.clock" :label="`提醒时间${index+1}`" :disabled="saving" @change="configureReminder" /></div><button v-if="clockRows.length>1" type="button" class="memo-text-button" :aria-label="`移除第${index+1}个提醒时间`" :disabled="saving" @click="removeClock(row.id)">移除</button></div><p class="memo-muted">每个时间分别完成，其他时间继续提醒。</p></section>
           </template>
-          <details v-if="draft.reminders?.[0] && (members.length > 1 || draft.reminders[0].all_members || recipientDifference)" class="memo-recipient-options">
+          <details v-if="draft.reminders?.[0] && (familyScope || draft.reminders[0].all_members || recipientDifference)" class="memo-recipient-options" open>
             <summary><span>提醒对象</span><small>{{ recipientSummary }}</small></summary>
-            <fieldset class="memo-setting-group memo-reminder" :disabled="saving" @change="recipientsChanged">
+            <template v-if="familyScope && draft.recurrence && (members.length===2 || draft.rotation_first_id)">
+              <label class="memo-field">分配方式<select :value="draft.rotation_first_id?'rotation':'fixed'" :disabled="saving" @change="changeAssignment"><option value="fixed">{{ draft.reminders[0].all_members?'家庭全员':'指定成员' }}</option><option value="rotation" :disabled="members.length!==2">两人轮值</option></select></label>
+              <template v-if="draft.rotation_first_id">
+                <label v-if="!initialRotationFirstId" class="memo-field">首位负责人<select v-model="draft.rotation_first_id" :disabled="saving"><option v-for="member in members" :key="member.id" :value="member.id">{{ member.display_name }}</option></select></label>
+                <p class="memo-muted">完成本次后，下一个尚未到时的提醒交给另一位。已到时和推后的提醒仍由原成员负责。</p>
+              </template>
+            </template>
+            <fieldset v-if="!draft.rotation_first_id" class="memo-setting-group memo-reminder" :disabled="saving" @change="recipientsChanged">
               <legend class="memo-sr">提醒对象</legend>
               <label class="memo-option">家庭全员<input v-model="draft.reminders[0].all_members" type="checkbox"></label>
               <div v-if="!draft.reminders[0].all_members" class="memo-recipients"><label v-for="member in members" :key="member.id" class="memo-option"><input v-model="draft.reminders[0].recipient_ids" type="checkbox" :value="member.id">{{ member.display_name }}</label></div>
             </fieldset>
-            <p v-if="recipientDifference" class="memo-muted">各时间原有提醒对象已保留；修改提醒对象将统一应用。</p>
+            <p v-if="!draft.rotation_first_id && recipientDifference" class="memo-muted">各时间原有提醒对象已保留；修改提醒对象将统一应用。</p>
           </details>
         </section>
       </details>

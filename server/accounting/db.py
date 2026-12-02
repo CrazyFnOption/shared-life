@@ -1,6 +1,7 @@
 """SQLite connections and explicit local account initialization."""
 
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 from functools import lru_cache
@@ -53,7 +54,7 @@ def connect(db_path: str | Path, *, read_only=False):
         connection.close()
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 18
 MAX_COUNTER = 9223372036854775807
 
 
@@ -70,7 +71,7 @@ def preflight(db_path):
         if not {'users','expenses','operations','revisions'}.issubset(tables):
             raise RuntimeError('unsupported_database_schema')
         marker = 'schema_migrations' in tables and db.execute("SELECT 1 FROM schema_migrations WHERE name='multi-family-v2'").fetchone()
-        if version in (8,9,10,11,12,13,14) and marker:
+        if version in range(8, SCHEMA_VERSION+1) and marker:
             expected = expected_columns(version)
             if tables != set(expected) or any({r['name'] for r in db.execute(f'PRAGMA table_info({table})')} != columns for table,columns in expected.items()):
                 raise RuntimeError('unsupported_database_schema')
@@ -83,7 +84,7 @@ def preflight(db_path):
                     raise RuntimeError('unsupported_database_schema')
             if [(r['name'],r['pk']) for r in db.execute('PRAGMA table_info(family_members)') if r['pk']] != [('user_id',1),('family_id',2)]:
                 raise RuntimeError('unsupported_database_schema')
-            if version in (9,10,11,12,13,14):
+            if version in range(9, SCHEMA_VERSION+1):
                 markers={'families-v1','family-owners-v1','multi-family-v2','memos-v1','plans-v1'}
                 if version>=10:
                     markers.add('memo-archive-v1')
@@ -91,6 +92,10 @@ def preflight(db_path):
                     if version>=12:markers.add('plan-bodies-v1')
                     if version>=13:markers.add('memo-actions-v1')
                     if version>=14:markers.add('feedback-v1')
+                    if version>=15:markers.add('feedback-family-v1')
+                    if version>=16:markers.add('household-workflows-v1')
+                    if version>=17:markers.add('shopping-categories-v1')
+                    if version>=18:markers.add('shopping-order-v1')
                     column=next(r for r in db.execute('PRAGMA table_info(memos)') if r['name']=='archive_state_json')
                     if (column['type'],column['notnull'],column['dflt_value'],column['pk'])!=('TEXT',1,"'{}'",0):
                         raise RuntimeError('unsupported_database_schema')
@@ -109,6 +114,14 @@ def preflight(db_path):
                     for name,definition in columns.items():
                         column=next(r for r in db.execute(f'PRAGMA table_info({table})') if r['name']==name)
                         if (column['type'],column['notnull'],column['dflt_value'],column['pk'])!=definition:raise RuntimeError('unsupported_database_schema')
+            if version>=16:
+                column=next(r for r in db.execute('PRAGMA table_info(memo_reminder_events)') if r['name']=='nudged_at')
+                if (column['type'], column['notnull'], column['dflt_value'], column['pk'])!=('TEXT',0,None,0):
+                    raise RuntimeError('unsupported_database_schema')
+            if version>=18:
+                column=next(r for r in db.execute('PRAGMA table_info(shopping_items)') if r['name']=='sort_position')
+                if (column['type'], column['notnull'], column['dflt_value'], column['pk'])!=('INTEGER',0,None,0):
+                    raise RuntimeError('unsupported_database_schema')
             return 'current' if version==SCHEMA_VERSION else 'previous'
         if version != 0 or marker or 'legacy_relation_epochs' in tables:
             raise RuntimeError('unsupported_database_schema')
@@ -132,9 +145,9 @@ def expected_columns(version):
     with connect(':memory:') as reference:
         reference.execute('BEGIN')
         _initialize_legacy(reference)
-        if version in (8,9,10,11,12,13,14):
+        if version in range(8, SCHEMA_VERSION+1):
             _migrate_multi_family(reference)
-        if version in (9,10,11,12,13,14):
+        if version in range(9, SCHEMA_VERSION+1):
             _migrate_memos(reference)
         if version>=10:
             _migrate_memo_archive(reference)
@@ -142,6 +155,10 @@ def expected_columns(version):
         if version>=12:_migrate_plan_bodies(reference)
         if version>=13:_migrate_memo_actions(reference)
         if version>=14:_migrate_feedback(reference)
+        if version>=15:_migrate_feedback_family(reference)
+        if version>=16:_migrate_household_workflows(reference)
+        if version>=17:_migrate_shopping_categories(reference)
+        if version>=18:_migrate_shopping_order(reference)
         return {r['name']:frozenset(c['name'] for c in reference.execute(f"PRAGMA table_info({r['name']})")) for r in reference.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
 
@@ -164,6 +181,10 @@ def initialize_database(db_path: str | Path) -> None:
             _migrate_plan_bodies(db)
             _migrate_memo_actions(db)
             _migrate_feedback(db)
+            _migrate_feedback_family(db)
+            _migrate_household_workflows(db)
+            _migrate_shopping_categories(db)
+            _migrate_shopping_order(db)
             db.commit()
         except BaseException:
             db.rollback()
@@ -237,6 +258,14 @@ def migrate_database(db_path):
                 _migrate_memo_actions(db)
             if db.execute("PRAGMA user_version").fetchone()[0]==13:
                 _migrate_feedback(db)
+            if db.execute("PRAGMA user_version").fetchone()[0]==14:
+                _migrate_feedback_family(db)
+            if db.execute("PRAGMA user_version").fetchone()[0]==15:
+                _migrate_household_workflows(db)
+            if db.execute("PRAGMA user_version").fetchone()[0]==16:
+                _migrate_shopping_categories(db)
+            if db.execute("PRAGMA user_version").fetchone()[0]==17:
+                _migrate_shopping_order(db)
             from server.automation.backups import validate_database
             validate_database(db)
             verify(db,before)
@@ -293,6 +322,59 @@ def _migrate_feedback(db):
         PRIMARY KEY(owner_id,id))""")
     db.execute("INSERT INTO schema_migrations(name) VALUES('feedback-v1')")
     db.execute('PRAGMA user_version=14')
+
+
+def _migrate_feedback_family(db):
+    db.execute("ALTER TABLE feedback ADD COLUMN family_id TEXT REFERENCES families(id)")
+    # NULL joined_at identifies memberships copied by schema 8, before feedback
+    # was introduced. Rejoining writes a new joined_at, so older rows stay private.
+    candidates = db.execute("""SELECT a.owner_id,a.id,a.created_at,m.joined_at,m.family_id
+        FROM feedback a JOIN family_members m ON m.user_id=a.owner_id
+        JOIN families f ON f.id=m.family_id
+        WHERE m.active=1 AND f.archived=0
+          AND (SELECT count(*) FROM family_members history WHERE history.user_id=m.user_id)=1
+    """).fetchall()
+    for row in candidates:
+        if row['joined_at'] is not None:
+            try:
+                joined = datetime.fromisoformat(row['joined_at'])
+                created = datetime.fromisoformat(row['created_at'])
+            except (TypeError, ValueError):
+                continue
+            # SQLite julianday rounds to milliseconds; provenance needs the full clock.
+            if joined.utcoffset() is None or created.utcoffset() is None or joined > created:
+                continue
+        db.execute('UPDATE feedback SET family_id=? WHERE owner_id=? AND id=?',
+                   (row['family_id'],row['owner_id'],row['id']))
+    db.execute("INSERT INTO schema_migrations(name) VALUES('feedback-family-v1')")
+    db.execute('PRAGMA user_version=15')
+
+
+def _migrate_household_workflows(db):
+    from server.household import calendar_feed, shopping
+    from server.memos import rotation
+
+    shopping.migrate(db)
+    calendar_feed.migrate(db)
+    rotation.migrate(db)
+    db.execute("INSERT INTO schema_migrations(name) VALUES('household-workflows-v1')")
+    db.execute('PRAGMA user_version=16')
+
+
+def _migrate_shopping_categories(db):
+    from server.household.shopping import migrate_categories
+
+    migrate_categories(db)
+    db.execute("INSERT INTO schema_migrations(name) VALUES('shopping-categories-v1')")
+    db.execute('PRAGMA user_version=17')
+
+
+def _migrate_shopping_order(db):
+    from server.household.shopping import migrate_order
+
+    migrate_order(db)
+    db.execute("INSERT INTO schema_migrations(name) VALUES('shopping-order-v1')")
+    db.execute('PRAGMA user_version=18')
 
 
 def _migrate_memo_actions(db):

@@ -1,5 +1,5 @@
 import { legacyChecklistKey } from './domain'
-import { currentOccurrenceAt, occurrenceAt } from './reminderSlots'
+import { rotationAt, rotationOwner, currentOccurrenceAt, isReminderRecipient, occurrenceAt } from './reminderSlots'
 import type { MemoPartition, MemoOccurrenceState, MemoSchedule } from './domain'
 import type { MemoRecordView, ScheduleView } from './types'
 
@@ -25,7 +25,7 @@ export function memoRecordViews(partition:MemoPartition|undefined,now=Date.now()
   const archived=!!record.archived||legacy
   const archivedAt=record.archived_at??null
   const currentAt=currentOccurrenceAt(record,now,Object.values(partition.calendar??{}).flatMap(cache=>cache.occurrences.filter(row=>row.memo_id===record.id)))
-  const common={snoozed_occurrences:record.snoozed_occurrences,checklist:record.checklist,current_occurrence_at:currentAt,category_id:record.category_id??'',focused:position>=0,focus_position:position,id:record.id,version:record.version,title:record.title,created_at:record.created_at,body:record.body_markdown,creator_id:record.author_id,creator_name:partition.users.find(u=>u.id===record.author_id)?.display_name??'原记录人',completed,archived,archived_at:archivedAt,archived_time_unknown:archived&&!archivedAt,can_edit:!archived,can_delete:record.author_id===partition.source.user_id,reminders:record.reminders??[],recurrence:record.recurrence??null,attachments:record.attachments.map(file=>{const local=partition.blobs.find(b=>b.id===file.id&&!b.frozen&&!b.restore_review),meta=partition.attachments.find(a=>a.id===file.id);return{id:file.id,kind:file.kind,sha256:file.sha256,file_name:file.name,mime_type:file.mime_type,size_bytes:file.size_bytes,blob:local?.blob,pending:local?.pending??meta?.state==='pending',error:local?.error}}),pending:partition.queue.some(q=>q.operation.entity_id===record.id),error:partition.queue.find(q=>q.operation.entity_id===record.id&&q.error)?.error}
+  const common={past_rotations:record.past_rotations,rotation:record.rotation,snoozed_occurrences:record.snoozed_occurrences,checklist:record.checklist,current_occurrence_at:currentAt,category_id:record.category_id??'',focused:position>=0,focus_position:position,id:record.id,version:record.version,title:record.title,created_at:record.created_at,body:record.body_markdown,creator_id:record.author_id,creator_name:partition.users.find(u=>u.id===record.author_id)?.display_name??'原记录人',completed,archived,archived_at:archivedAt,archived_time_unknown:archived&&!archivedAt,can_edit:!archived,can_delete:record.author_id===partition.source.user_id,reminders:record.reminders??[],recurrence:record.recurrence??null,attachments:record.attachments.map(file=>{const local=partition.blobs.find(b=>b.id===file.id&&!b.frozen&&!b.restore_review),meta=partition.attachments.find(a=>a.id===file.id);return{id:file.id,kind:file.kind,sha256:file.sha256,file_name:file.name,mime_type:file.mime_type,size_bytes:file.size_bytes,blob:local?.blob,pending:local?.pending??meta?.state==='pending',error:local?.error}}),pending:partition.queue.some(q=>q.operation.entity_id===record.id),error:partition.queue.find(q=>q.operation.entity_id===record.id&&q.error)?.error}
   const slotHistory:MemoRecordView[]=(record.reminder_occurrences??[]).filter(slot=>slot.archived_at).map(slot=>({...common,kind:'memo' as const,category_id:record.category_id??'',focused:false,focus_position:-1,occurrence_key:`${record.id}:${occurrenceAt(slot.occurrence_at)}`,occurrence_at:occurrenceAt(slot.occurrence_at),current_occurrence_at:occurrenceAt(slot.occurrence_at),archived:true,completed:slot.completed,archived_at:slot.archived_at,archived_time_unknown:false,can_edit:false}))
   if(record.kind==='schedule'&&record.schedule){
    const pending=partition.queue.filter(q=>q.operation.entity_type==='memo'&&q.operation.entity_id===record.id),snapshot=partition.snapshot.find(m=>m.id===record.id)
@@ -55,4 +55,46 @@ export function memoRecordViews(partition:MemoPartition|undefined,now=Date.now()
 /** Creation time belongs to the original record, independent of focus or edits. */
 export function homeFocusedRecords(records:MemoRecordView[]):MemoRecordView[]{
  return records.filter(record=>record.focused&&!record.completed&&!record.archived).sort((a,b)=>(Date.parse(b.created_at??'')||0)-(Date.parse(a.created_at??'')||0)||a.id.localeCompare(b.id))
+}
+
+/** Keep personal reminder targets separate from the shared memo detail and editor. */
+export function homeMemoRecordViews(partition:MemoPartition|undefined,records:MemoRecordView[],now=Date.now()):MemoRecordView[]{
+ if(!partition)return[]
+ return records.flatMap(record=>{
+  if(!record.focused||record.completed||record.archived)return[]
+  const rules=record.reminders??[]
+  if(!rules.length)return[record]
+  const raw=partition.local.find(item=>item.id===record.id)
+  if(!raw)return[]
+  if(raw.rotation||raw.past_rotations||raw.rotation_first_id||raw.excluded_occurrences){
+   const at=raw.recipient_occurrence?.occurrence_at
+   if(record.pending||!at||raw.excluded_occurrences?.includes(at))return[]
+   const period=rotationAt(raw,at)
+   if(period){
+    if(rotationOwner(period,at)!==partition.source.user_id)return[]
+   }else{
+    if(raw.rotation_first_id&&!raw.rotation)return[]
+    if(!rules.some(rule=>rule.id===raw.recipient_occurrence?.reminder_id&&isReminderRecipient(rule,partition.source.user_id)))return[]
+   }
+   return [{...record,current_occurrence_at:at}]
+  }
+  const matching=rules.filter(rule=>isReminderRecipient(rule,partition.source.user_id))
+  if(!matching.length)return[]
+  if(matching.length===rules.length)return[record]
+  if(raw.recipient_occurrence===null)return[]
+  const pending=partition.queue.filter(q=>q.operation.entity_type==='memo'&&q.operation.entity_id===raw.id)
+  const cachedVersion=pending.length&&pending.every(q=>['complete','archive'].includes(q.operation.kind))
+   ?partition.snapshot.find(item=>item.id===raw.id)?.version??raw.version:raw.version
+  const cached=Object.values(partition.calendar??{}).flatMap(cache=>cache.occurrences.filter(row=>row.memo_id===raw.id&&row.record_version===cachedVersion))
+  const confirmed=raw.recipient_occurrence
+  if(confirmed&&!raw.reminder_occurrences?.some(slot=>slot.archived_at&&occurrenceAt(slot.occurrence_at)===confirmed.occurrence_at)){
+   const today=occurrenceAt(new Date(now).toISOString()).slice(0,10)
+   // Roll forward only once the same rule has a newer verified occurrence.
+   const rolledOver=cached.some(row=>row.date<=today&&row.date>confirmed.occurrence_at.slice(0,10)
+    &&(row.reminder_ids??[row.reminder_id]).includes(confirmed.reminder_id))
+   if(!rolledOver)return[{...record,current_occurrence_at:confirmed.occurrence_at}]
+  }
+  const currentAt=currentOccurrenceAt({...raw,current_occurrence_at:null},now,cached,undefined,new Set(matching.map(rule=>rule.id)))
+  return currentAt?[{...record,current_occurrence_at:currentAt}]:[]
+ })
 }

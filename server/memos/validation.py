@@ -66,6 +66,18 @@ def validate(db):
             member=db.execute('SELECT relation_epoch FROM family_members WHERE user_id=? AND family_id=?',(uid,memo['namespace'])).fetchone()
             if not member or not isinstance(row[key],int) or not 0<row[key]<=member[0]:bad()
     from server.automation.backups import validate_relation_source
+    if db.execute('PRAGMA user_version').fetchone()[0]>=16:
+        from .calendar import local_time
+        for pair in db.execute('SELECT * FROM memo_rotations'):
+            memo=memos[pair['memo_id']]
+            if local_time(pair['starts_at']).isoformat(timespec='microseconds')!=pair['starts_at']:bad()
+            if pair['ends_at'] and local_time(pair['ends_at']).isoformat(timespec='microseconds')!=pair['ends_at']:bad()
+            if memo['scope']!='shared' or (pair['ends_at'] is None and
+                    (not memo['recurrence_json'] or not json.loads(memo['reminders_json']))):bad()
+            for prefix in ('first','second'):
+                validate_relation_source(db,pair[prefix+'_id'],'shared',memo['namespace'],pair[prefix+'_epoch'])
+        for turn in db.execute('SELECT through_at FROM memo_rotation_turns'):
+            if local_time(turn[0]).isoformat(timespec='microseconds')!=turn[0]:bad()
     for row in db.execute('SELECT * FROM memo_operations'):
         if row['source_restore_id']!=restore:bad()
         validate_relation_source(db,row['user_id'],row['source_scope'],row['family_id'],row['relation_epoch'])
@@ -88,6 +100,9 @@ def validate(db):
         memo=memos.get(row['memo_id'])
         if not memo or (memo['scope'],memo['namespace'])!=(row['scope'],row['namespace']) or row['user_id'] not in people:bad()
         if 'delivery_revision' in row.keys():
+            if 'nudged_at' in row.keys() and row['nudged_at'] is not None:
+                from datetime import datetime
+                if not row['delivery_revision'] or row['scope']!='shared' or datetime.fromisoformat(row['nudged_at']).tzinfo is None:bad()
             if type(row['delivery_revision'])!=int or row['delivery_revision']<0:bad()
             if bool(row['delivery_at'])!=bool(row['delivery_revision']):bad()
             if row['delivery_at']:

@@ -100,6 +100,16 @@ class HTTPProvider:
                 'Only supplied assignable user ids may be assigned, otherwise []. If no change is needed return no items; do not repeat adopted proposals. '
                 'Unknown dates stay null. Include completion criteria in body_markdown. Use web search only when current facts require verification and permission is given. '
                 'If not verified state 未核实; never invent sources. Do not access other records or private financial information.')
+            if (payload.get('wish') or {}).get('wish_kind')=='未来旅行':
+                instruction+=(' For travel wishes, use supplied destination, days, preferences, and fixed bookings. Preserve booked dates, locations and commitments. '
+                    'Create exactly one stage per travel day titled 第 N 天 · theme, in chronological position. '
+                    'Use only Markdown list rows in each day body, one stop per line in the exact format "- 时段｜地点｜安排｜交通与衔接". '
+                    'Specify an actionable activity and a plausible transit option between stops. Treat unverified hours, fares, service numbers and travel times as 待核实, never as facts. '
+                    'Keep preparation separate in one 出发前准备 stage with checkable tasks. Keep specific corrections confined to the requested day.')
+            if payload.get('travel_day_revision'):
+                instruction+=(' For travel_day_revision, reply ONLY with one stage update targeting the given day id, '
+                    'even if it is a draft stage. changed_fields must be ["body_markdown"]. Return its complete amended route. '
+                    'Never return any other item; return no items if clarification is needed.')
             content=[{'type':'input_text','text':canonical_json({k:v for k,v in payload.items() if k!='materials'})}]
             for material in payload.get('materials',[]):
                 data=material['data'];mime=material['mime_type']

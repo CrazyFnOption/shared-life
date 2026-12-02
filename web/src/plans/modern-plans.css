@@ -6,3 +6,25 @@
 
 /* Planning stays readable alongside the next concrete action. */
 .plans-workspace .wp-next,.plans-workspace .wp-questions,.plans-workspace .wp-related{margin:24px 0;padding:22px;background:var(--wp-paper);border:1px solid var(--wp-line);border-radius:16px}.plans-workspace .wp-next{background:var(--wp-soft);border-color:transparent}.plans-workspace .wp-next-title{display:block;text-align:left;border:0;background:none;padding:8px 0;color:var(--wp-ink);font-size:21px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}.plans-workspace .wp-next>.wp-save{margin-top:14px}.plans-workspace .wp-questions h3{font-size:15px;margin-bottom:12px}.plans-workspace .wp-plan-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:28px}.plans-workspace .wp-plan-toolbar h3{font-size:17px}.plans-workspace .wp-stage-body{margin:12px 0 18px}.plans-workspace .wp-stage-progress{margin:8px 0 12px}.plans-workspace .wp-task{flex-wrap:wrap}.plans-workspace .wp-task-copy{flex:1;min-width:0;text-align:left}.plans-workspace .wp-task-detail{flex-basis:100%;padding:12px 0 16px 44px;min-width:0}.plans-workspace .wp-task-detail>.wp-markdown{font-size:15px}.plans-workspace .wp-task-detail .wp-inline-actions{flex-wrap:wrap}.plans-workspace .wp-done .wp-task-detail{text-decoration:none}.plans-workspace .wp-task-copy[aria-expanded=true]{color:var(--wp-accent)}
+
+.travel-brief { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr)); gap:12px; margin:0; padding:14px; border:1px solid var(--wp-line); border-radius:12px }
+.travel-brief legend { font-weight:650 }
+.travel-days { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0 }
+.plans-workspace .travel-days button { padding:7px 12px; border:1px solid var(--wp-line); background:var(--wp-paper); color:var(--wp-ink); transition:none; border-radius:18px }
+.plans-workspace .travel-days button[aria-pressed=true] { background:var(--wp-soft); color:var(--wp-accent); border-color:var(--wp-accent); font-weight:650 }
+.travel-route h4 { margin:12px 0; font-size:1.1rem }
+.travel-stops { list-style:none; padding:0; margin:12px 0 }
+.travel-stops li { display:grid; grid-template-columns:minmax(3.8em,auto) 1fr; gap:14px; border-top:1px solid var(--wp-line); padding:12px 0; overflow-wrap:anywhere }
+.travel-stops small { font-weight:650 }
+.travel-stops p { margin:4px 0 }
+.travel-stops a { font-size:.85em; color:var(--wp-accent) }
+.travel-day-name { display:grid; gap:6px }
+.travel-day-name > strong { color:var(--wp-accent); font-size:14px }
+.travel-day-actions { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px }
+.travel-day-actions .wp-link { padding-inline:10px }
+.travel-day-actions .travel-day-adjust { background:var(--wp-soft); border-radius:10px }
+.travel-day-more { position:relative; margin-inline-start:auto }
+.travel-day-more > summary { display:flex; align-items:center; gap:4px; min-height:44px; padding:8px 10px; border-radius:10px; color:var(--wp-muted); font-size:13px; cursor:pointer }
+.travel-day-more > summary::-webkit-details-marker { display:none }
+.travel-day-more[open] > summary { background:var(--wp-soft) }
+.travel-day-more > .danger { position:absolute; z-index:1; inset-inline-end:0; top:100%; margin-top:4px; background:var(--wp-paper); border:1px solid var(--wp-line); border-radius:10px; color:var(--sl-danger); white-space:nowrap; box-shadow:0 4px 14px #183a301a }

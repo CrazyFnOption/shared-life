@@ -7,6 +7,8 @@ from server.memos.models import Model
 class Message(Model):
     op_id:UUID
     content:str=Field(min_length=1,max_length=8000)
+    travel_day_id:UUID|None=None
+    travel_draft_id:UUID|None=None
     attachment_ids:list[UUID]=Field(default_factory=list,max_length=5)
     allow_web:bool=Field(default=True,strict=True)
     base_version:int=Field(ge=1,strict=True)

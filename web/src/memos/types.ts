@@ -1,5 +1,5 @@
 import type { MemoOccurrence } from './calendarCache'
-import type { ChecklistItem, MemoChecklist, MemoOperation, MemoReminder, MemoRecurrence, MemoSchedule } from './domain'
+import type { ChecklistItem, MemoChecklist, MemoOperation, MemoReminder, MemoRotation, PastMemoRotation, MemoRecurrence, MemoSchedule } from './domain'
 import type { Source } from '../types'
 
 /** Presentation contracts only. The transport and IDB contracts belong to the host. */
@@ -22,6 +22,8 @@ export interface MemoAttachmentView {
   error?: string
 }
 interface RecordView {
+  past_rotations?:PastMemoRotation[]
+  rotation?:MemoRotation
   snoozed_occurrences?:{occurrence_at:string;delivery_at:string}[]
   checklist?: MemoChecklist
   id: string
@@ -75,6 +77,7 @@ export interface ScheduleView extends RecordView {
 export type MemoRecordView = MemoView | ScheduleView
 export interface MemoQuickReminder { amount: number; unit: 'minute' | 'hour' | 'day' | 'week' }
 export interface MemoDraft {
+  rotation_first_id?:string|null
   checklist_items?: ChecklistItem[]
   checklist_checked_ids?:string[]
   checklist_checks?:{item_id:string;checked:boolean}[]

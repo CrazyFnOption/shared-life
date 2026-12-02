@@ -51,7 +51,19 @@ class ChecklistCheck(Model):
     checked: bool = Field(strict=True)
 
 
+class NudgeData(Model):
+    base_version: int = Field(ge=1, strict=True)
+    occurrence_at: datetime
+
+    @field_validator('occurrence_at')
+    @classmethod
+    def aware(cls, value):
+        if value.tzinfo is None: raise ValueError('Timezone required')
+        return value
+
+
 class MemoData(Model):
+    rotation_first_id: UUID | None = None
     checklist_items: list[ChecklistItem] | None = Field(default=None,max_length=100)
     checklist_checks: list[ChecklistCheck] | None = Field(default=None,max_length=100)
     checklist_occurrence_at: datetime | None = None

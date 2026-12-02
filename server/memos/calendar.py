@@ -108,13 +108,22 @@ def reminder_instances(record,start,end,effective_from=None,include_completed=Fa
 
 
 def reminder_occurrences(record,start,end,effective_from=None):
-    seen=set();result=[]
+    by_time={}
     for item in reminder_instances(record,start,end,effective_from):
-        if item['occurrence_at'] not in seen:result.append(item);seen.add(item['occurrence_at'])
-    return result
+        instant=item['occurrence_at']
+        if instant not in by_time:
+            by_time[instant]=item
+            continue
+        original=by_time[instant]
+        if item['reminder_id']!=original['reminder_id']:
+            # Keep one calendar row without losing another rule's recipients.
+            rule_ids=original.setdefault('reminder_ids',[original['reminder_id']])
+            if item['reminder_id'] not in rule_ids:
+                rule_ids.append(item['reminder_id'])
+    return list(by_time.values())
 
 
-def current_occurrence(record,now,effective_from=None):
+def current_occurrence(record,now,effective_from=None,rule_ids=None,assignee=None,deliveries=None):
     """Missed cycles merge into the latest pending occurrence of each clock."""
     recurrence=record.get('recurrence')
     span={'daily':1,'weekly':7,'monthly':32,'yearly':366}[recurrence['frequency']]*(recurrence['interval']+1) if recurrence else 0
@@ -126,11 +135,77 @@ def current_occurrence(record,now,effective_from=None):
     finished={item['occurrence_at'] for item in record.get('reminder_occurrences',[]) if item.get('archived_at')}
     latest={};future={}
     for item in items:
+        if rule_ids is not None and item['reminder_id'] not in rule_ids:continue
         if item['date']<=now.date().isoformat():latest[item['reminder_id']]=item
-        elif item['reminder_id'] not in future and item['occurrence_at'] not in finished:future[item['reminder_id']]=item
-    candidates=[item if item['occurrence_at'] not in finished else future.get(identity) for identity,item in latest.items()]
+        elif item['reminder_id'] not in future and item['occurrence_at'] not in finished and (not assignee or assignee(item)):future[item['reminder_id']]=item
+    candidates=[item if item['occurrence_at'] not in finished and (not assignee or assignee(item)) else future.get(identity) for identity,item in latest.items()]
     candidates=[item for item in candidates if item is not None and item['occurrence_at'] not in finished]
     candidates.extend(item for identity,item in future.items() if identity not in latest and item['occurrence_at'] not in finished)
-    due=[item for item in candidates if local_time(item['occurrence_at'])<=now]
-    candidates=due or candidates
-    return min(candidates,key=lambda item:(item['occurrence_at'],item['reminder_id'])) if candidates else None
+    if deliveries:
+        for at,delivery in deliveries.items():
+            if delivery and delivery['delivery_at']!=at and at not in finished:
+                candidates.append({'occurrence_at':at,'reminder_id':delivery['rule_id']})
+    def target(item):
+        override=(deliveries or {}).get(item['occurrence_at'])
+        return local_time(override['delivery_at'] if override else item['occurrence_at']),item['reminder_id']
+    return min(candidates,key=target) if candidates else None
+
+
+def delivery_overrides(db,record,src):
+    """A revised slot stays with its original recipients and membership epochs."""
+    from .events import signature
+    from .rotation import recipient_for
+    rules={r['id']:r for r in record['reminders']}
+    rows=db.execute("""SELECT * FROM memo_reminder_events WHERE memo_id=? AND source_restore_id=?
+        AND (delivery_revision>0 OR (user_id=? AND COALESCE(relation_epoch,0)!=?))""",
+        (record['id'],src['restore_id'],src['user_id'],src['relation_epoch']))
+    overrides={}
+    for row in rows:
+        at=row['occurrence']
+        overrides.setdefault(at,None)
+        if (row['user_id']!=src['user_id'] or (row['relation_epoch'] or 0)!=src['relation_epoch']
+                or row['status']!='ready' or not row['delivery_at']):continue
+        rule=rules.get(row['rule_id'])
+        if not rule or row['rule_signature']!=signature(rule,record['recurrence'],record['schedule']):continue
+        owner=recipient_for(db,record,at)
+        if owner is None:
+            if row['nudged_at'] or not rule['all_members'] and src['user_id'] not in rule['recipient_ids']:continue
+        elif owner!=src['user_id']:continue
+        overrides[at]=row
+    return overrides
+
+
+def personal_occurrences(db,record,src,start,end,effective_from,*,effective_clock=True):
+    """Personal calendar slots retain their original action key across a snooze."""
+    from .rotation import recipient_for
+    rules={r['id']:r for r in record['reminders']}
+    revised=delivery_overrides(db,record,src)
+    extra_days=set()
+    for key,row in revised.items():
+        if row and (effective_clock or recipient_for(db,record,key) is not None) and start<=local_time(row['delivery_at']).date()<=end:
+            day=local_time(key).date()
+            if not start<=day<=end:extra_days.add(day)
+    instances=reminder_instances(record,start,end,effective_from)
+    for day in extra_days:
+        instances.extend(reminder_instances(record,day,day,effective_from))
+    visible={}
+    for item in instances:
+        key=item['occurrence_at'];rule=rules[item['reminder_id']]
+        owner=recipient_for(db,record,key)
+        if owner is not None and owner!=src['user_id']:continue
+        if owner is None and not rule['all_members'] and src['user_id'] not in rule['recipient_ids']:continue
+        delivery=key
+        if key in revised:
+            row=revised[key]
+            if not row or row['rule_id']!=rule['id']:continue
+            if effective_clock or owner is not None:delivery=row['delivery_at']
+        when=local_time(delivery)
+        if not start<=when.date()<=end:continue
+        if key in visible:
+            old=visible[key]
+            ids=old.setdefault('reminder_ids',[old['reminder_id']])
+            if rule['id'] not in ids:ids.append(rule['id'])
+        else:
+            day=when.date().isoformat()
+            visible[key]={**item,'date':day,'start_date':day,'start_time':when.strftime('%H:%M'),'delivery_at':delivery}
+    return list(visible.values())

@@ -12,6 +12,7 @@ async function attachment(source:Source,memoId:string,id:string,blob?:Blob):Prom
  }finally{if(blob)apiWrites.value--}
 }
 export const memoApi={
+ nudge:(source:Source,id:string,base_version:number,occurrence_at:string)=>apiRequest<{source:Source;occurrence_at:string}>(`/memos/records/${encodeURIComponent(id)}/nudge`,source.user_id,{base_version,occurrence_at},undefined,undefined,source),
  receipt:(userId:string,source:Source,id:string)=>apiRequest<{source:Source;receipt:MemoReceipt}>(`/memos/operations/${encodeURIComponent(id)}`,userId,undefined,undefined,undefined,source),
  notification:(userId:string,source:Source,id:string)=>apiRequest<{source:Source;message:MemoMessage|null;notice?:string;choose_scope?:boolean}>(`/memos/notifications/${encodeURIComponent(id)}`,userId,undefined,undefined,undefined,source),
  calendar:(userId:string,source:Source,month:string)=>{const range=calendarBounds(month);return apiRequest<MemoCalendarSnapshot>(`/memos/calendar?from_date=${range.from}&to_date=${range.to}`,userId,undefined,undefined,undefined,source)},

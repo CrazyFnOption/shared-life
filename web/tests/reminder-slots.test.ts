@@ -3,7 +3,7 @@ import { applyMemoOperation, newMemoPartition, projectMemos } from '../src/memos
 import type { MemoRecord } from '../src/memos/domain'
 import { copyDraft } from '../src/memos/types'
 import { currentOccurrenceAt, reminderInstances } from '../src/memos/reminderSlots'
-import { memoRecordViews, homeFocusedRecords } from '../src/memos/view'
+import { memoRecordViews, homeFocusedRecords, homeMemoRecordViews } from '../src/memos/view'
 import { reminderCalendarViews } from '../src/memos/reminderCalendar'
 import { schedulesForDay } from '../src/memos/dates'
 const source={protocol_version:2 as const,user_id:'fake-user',restore_id:'fake-restore',scope:'private' as const,family_id:null,relation_epoch:0}
@@ -54,4 +54,74 @@ test('old date-only multi-clock operation uses planned day when a relative remin
  const p=newMemoPartition(source),item=record();item.kind='schedule';item.schedule={start_date:'2026-11-16',end_date:null,start_time:'00:30',end_time:null};item.recurrence={...item.recurrence!,start_date:'2026-11-16'};item.reminders=[{...item.reminders![0]!,mode:'relative',at:null,offset_minutes:60},{...item.reminders![1]!,mode:'relative',at:null,offset_minutes:0}];p.local=[item]
  applyMemoOperation(p,{op_id:'old-date-only',entity_type:'memo',entity_id:item.id,base_version:1,kind:'complete',data:{completed:true,occurrence_date:'2026-11-16'}},source.user_id,'2026-11-16T10:00:00+08:00')
  expect(p.local[0]!.reminder_occurrences).toMatchObject([{occurrence_at:'2026-11-15T23:30:00+08:00',completed:true}]);expect(p.local[0]!.completed).toBe(false)
+})
+
+test('家庭首页和日程按每个提醒时间的接收人筛选，保留普通关注项与共享详情',()=>{
+ const now=Date.parse('2026-11-16T10:00:00+08:00'),day='2026-11-16'
+ const shared={...source,scope:'shared' as const,family_id:'fake-family',relation_epoch:1}
+ const other='other-user'
+ const mixed:MemoRecord={...record(),scope:'shared',family_id:shared.family_id,current_occurrence_at:`${day}T09:00:00+08:00`}
+ mixed.reminders![0]!.recipient_ids=[other]
+ mixed.snoozed_occurrences=[{occurrence_at:`${day}T21:00:00+08:00`,delivery_at:`${day}T22:00:00+08:00`}]
+ const untimed={...mixed,id:'untimed',reminders:[],recurrence:null,current_occurrence_at:null}
+ const local=[mixed,untimed,...(['all','mine','theirs'] as const).map((id,index)=>({...mixed,id,recurrence:null,current_occurrence_at:null,reminders:[{...mixed.reminders![0]!,at:`${day}T1${index}:00:00+08:00`,all_members:id==='all',recipient_ids:id==='theirs'?[other]:[source.user_id]}]}))]
+ const mixedRows=reminderInstances(mixed,now)
+ for(const {userId,clock,owned,excluded} of [
+  {userId:source.user_id,clock:'21:00',owned:'mine',excluded:'theirs'},
+  {userId:other,clock:'09:00',owned:'theirs',excluded:'mine'},
+ ]){
+  const p=newMemoPartition({...shared,user_id:userId})
+  p.local=structuredClone(local)
+  p.local_focus={id:'focus',version:1,targets:local.map(item=>({kind:'memo',id:item.id}))}
+  p.calendar={'2026-11':{versions:{[mixed.id]:1},occurrences:mixedRows}}
+  const views=memoRecordViews(p,now),home=homeMemoRecordViews(p,views,now)
+  expect(home.map(item=>item.id)).toEqual([mixed.id,'untimed','all',owned])
+  expect(home[0]?.current_occurrence_at).toBe(`${day}T${clock}:00+08:00`)
+  expect(home[0]?.reminders).toHaveLength(2)
+  expect(views.some(item=>item.id===excluded)).toBe(true)
+  expect(views[0]?.current_occurrence_at).toBe(mixed.current_occurrence_at)
+  const calendar=schedulesForDay(reminderCalendarViews(p,views),day)
+  expect(calendar.find(item=>item.id===mixed.id)?.start_time).toBe(clock)
+  expect(calendar.filter(item=>item.id!==mixed.id).map(item=>item.id)).toEqual(['all',owned])
+  if(userId===source.user_id){
+   expect(home[0]?.snoozed_occurrences?.[0]).toMatchObject({occurrence_at:home[0]?.current_occurrence_at,delivery_at:`${day}T22:00:00+08:00`})
+   applyMemoOperation(p,{op_id:'complete-mine',entity_type:'memo',entity_id:mixed.id,base_version:1,kind:'complete',data:{completed:true,occurrence_at:home[0]!.current_occurrence_at}},userId,`${day}T10:00:00+08:00`)
+   expect(p.local[0]?.reminder_occurrences).toMatchObject([{occurrence_at:`${day}T21:00:00+08:00`,completed:true}])
+   expect(p.local[0]?.completed).toBe(false)
+  }
+ }
+})
+
+test('首页使用服务端个人时点，未缓存的农历时点也能离线完成',()=>{
+ const p=newMemoPartition({...source,scope:'shared',family_id:'fake-family',relation_epoch:1})
+ const raw=record(),at='2027-03-11T21:00:00+08:00'
+ raw.scope='shared'
+ raw.family_id=p.source.family_id
+ raw.recurrence={...raw.recurrence!,calendar:'lunar',frequency:'yearly',lunar_month:2,lunar_day:4,weekdays:undefined}
+ raw.reminders![0]!.recipient_ids=['other-user']
+ raw.recipient_occurrence={occurrence_at:at,reminder_id:raw.reminders![1]!.id}
+ p.local=[raw]
+ p.local_focus={id:'focus',version:1,targets:[{kind:'memo',id:raw.id}]}
+ const now=Date.parse('2026-11-16T10:00:00+08:00')
+ const home=()=>homeMemoRecordViews(p,memoRecordViews(p,now),now)
+ expect(home()).toMatchObject([{id:raw.id,current_occurrence_at:at}])
+ applyMemoOperation(p,{op_id:'fake-completion',entity_type:'memo',entity_id:raw.id,base_version:1,kind:'complete',data:{completed:true,occurrence_at:at}},source.user_id)
+ expect(p.local[0]?.reminder_occurrences?.[0]).toMatchObject({occurrence_at:at,reminder_id:raw.reminders![1]!.id,completed:true})
+ expect(home()).toEqual([])
+})
+
+test('离线跨日时已确认缓存可以推进同一接收人的本次提醒',()=>{
+ const p=newMemoPartition({...source,scope:'shared',family_id:'fake-family',relation_epoch:1})
+ const raw=record()
+ raw.scope='shared'
+ raw.family_id=p.source.family_id
+ raw.reminders![0]!.recipient_ids=['other-user']
+ raw.recipient_occurrence={occurrence_at:'2026-11-16T21:00:00+08:00',reminder_id:raw.reminders![1]!.id}
+ p.local=[raw]
+ p.local_focus={id:'focus',version:1,targets:[{kind:'memo',id:raw.id}]}
+ const now=Date.parse('2026-11-17T08:00:00+08:00')
+ const home=()=>homeMemoRecordViews(p,memoRecordViews(p,now),now)
+ expect(home()[0]?.current_occurrence_at).toBe('2026-11-16T21:00:00+08:00')
+ p.calendar={'2026-11':{versions:{[raw.id]:raw.version},occurrences:reminderInstances(raw,now)}}
+ expect(home()[0]?.current_occurrence_at).toBe('2026-11-17T21:00:00+08:00')
 })

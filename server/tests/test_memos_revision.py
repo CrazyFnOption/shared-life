@@ -196,3 +196,26 @@ def test_memo_outbox_rechecks_revocation_after_simulated_external_send(home,monk
     with connect(path) as db:
         assert db.execute("SELECT status FROM notification_outbox WHERE dedup_key LIKE 'memo:%'").fetchone()[0]=='cancelled'
         assert db.execute('SELECT status FROM push_deliveries').fetchone()[0]=='sent'
+
+
+@pytest.mark.parametrize(('start','expected_day'),[('2090-11-10','2090-11-11'),('2090-12-01','2090-12-01')])
+def test_mixed_recipient_snapshot_respects_rule_activation_and_future_start(home,monkeypatch,start,expected_day):
+    _,_,(a,b,_)=home
+    family=create(a,'虚构提醒家庭');join(a,b,family)
+    a_id=a.headers['X-Expected-User'];b_id=b.headers['X-Expected-User']
+    clock(monkeypatch,calendar.anchor('2090-11-01','08:00'))
+    item=saved(op(a,'memo',str(uuid4()),'create',{'title':'原备忘'},fid=family))
+    clock(monkeypatch,calendar.anchor('2090-11-10','12:00'))
+    rules=[
+        {'id':str(uuid4()),'at':calendar.anchor(start,time).isoformat(),'recipient_ids':[user]}
+        for time,user in [('09:00',b_id),('21:00',a_id)]
+    ]
+    recurrence={'start_date':start,'frequency':'daily','interval':1,'calendar':'solar'}
+    saved(op(a,'memo',item['id'],'update',{'title':item['title'],'reminders':rules,'recurrence':recurrence},1,family))
+    own_a=a.get('/api/v2/memos/sync',headers=headers(a,family)).json()['memos'][0]
+    own_b=b.get('/api/v2/memos/sync',headers=headers(b,family)).json()['memos'][0]
+    assert own_a['current_occurrence_at']==own_b['current_occurrence_at']
+    assert own_b['recipient_occurrence']=={'reminder_id':rules[0]['id'],'occurrence_at':calendar.anchor(expected_day,'09:00').isoformat()}
+    assert own_a['recipient_occurrence']=={'reminder_id':rules[1]['id'],'occurrence_at':calendar.anchor(start,'21:00').isoformat()}
+    done=saved(op(b,'memo',item['id'],'complete',{'completed':True,'occurrence_at':own_b['recipient_occurrence']['occurrence_at']},2,family))
+    assert done['reminder_occurrences'][0]['occurrence_at']==own_b['recipient_occurrence']['occurrence_at']

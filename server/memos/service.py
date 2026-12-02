@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from fastapi import HTTPException
 from server.accounting import families, images
 from server.accounting.ledger import canonical_json
-from server.memos import models
+from server.memos import models, rotation
 
 MAX_FILE_BYTES=20*1024*1024
 
@@ -55,21 +55,40 @@ def category_dto(row):
     return {key:row[key] for key in ('id','scope','creator_id','name','version','position','created_at','updated_at')} | {'family_id':row['namespace'] if row['scope']=='shared' else None,'deleted':bool(row['deleted'])}
 
 
-def memo_dto(db,row):
+def memo_dto(db,row,viewer_id=None):
     result={key:row[key] for key in ('id','scope','author_id','updated_by','category_id','title','body_markdown','version','created_at','updated_at','kind')}
     result.update(family_id=row['namespace'] if row['scope']=='shared' else None,attachments=descriptors(db,row['id']))
     result.update({key:bool(row[key]) for key in ('completed','archived','deleted')})
     result['completed_at']=row['completed_at']
     result['checklist']=json.loads(row['checklist_json'])
-    result['snoozed_occurrences']=[dict(item) for item in db.execute("SELECT DISTINCT occurrence AS occurrence_at,delivery_at FROM memo_reminder_events WHERE memo_id=? AND delivery_revision>0 AND status='ready' ORDER BY occurrence",(row['id'],))]
+    result['snoozed_occurrences']=[dict(item) for item in db.execute("SELECT DISTINCT occurrence AS occurrence_at,delivery_at FROM memo_reminder_events WHERE memo_id=? AND delivery_at!=occurrence AND status='ready' AND source_restore_id=(SELECT restore_id FROM app_state WHERE singleton=1) ORDER BY occurrence",(row['id'],))]
     result.update({key:json.loads(row[key+'_json']) if row[key+'_json'] else None for key in ('schedule','reminders','recurrence')})
+    rotation_state=rotation.metadata(db,row['id'],result['family_id'])
+    result.update(rotation_state)
     from .lifecycle import metadata
     result.update(metadata(db,row))
     from .calendar import current_occurrence,local_time
     from .events import rule_effective_at
     effective={rule['id']:rule_effective_at(db,result,rule) for rule in result['reminders']}
-    current=current_occurrence(result,local_time(datetime.now(UTC)),effective)
+    now=local_time(datetime.now(UTC))
+    current=current_occurrence(result,now,effective)
     result['current_occurrence_at']=current['occurrence_at'] if current else None
+    if viewer_id is not None:
+        matching={rule['id'] for rule in result['reminders'] if rule['all_members'] or viewer_id in rule['recipient_ids']}
+        from .calendar import delivery_overrides
+        src=source(db,viewer_id)
+        overrides=delivery_overrides(db,result,src)
+        if overrides:
+            result['excluded_occurrences']=[at for at,item in overrides.items() if item is None]
+        if rotation_state or overrides or matching and len(matching)<len(effective):
+            def assigned(item):
+                at=item['occurrence_at']
+                owner=rotation.recipient_for(db,result,at)
+                return ((at not in overrides or overrides[at] is not None)
+                        and (item['reminder_id'] in matching if owner is None else owner==viewer_id))
+            personal=current_occurrence(result,now,effective,rule_ids=None if rotation_state else matching,
+                                        assignee=assigned,deliveries=overrides)
+            result['recipient_occurrence']={key:personal[key] for key in ('occurrence_at','reminder_id')} if personal else None
     return result
 
 
@@ -86,13 +105,13 @@ def snapshot(db,user_id):
     memos=db.execute('SELECT * FROM memos WHERE scope=? AND namespace=? AND (deleted=0 OR author_id=?) ORDER BY created_at,id',(src['scope'],ns,user_id)).fetchall()
     attachments=[attachment_meta(r) for r in db.execute('SELECT a.* FROM memo_attachments a JOIN memos m ON m.id=a.memo_id WHERE m.scope=? AND m.namespace=? AND (m.deleted=0 OR m.author_id=?) ORDER BY a.id',(src['scope'],ns,user_id))]
     requests=[deletions.dto(r) for r in db.execute('SELECT r.* FROM memo_deletion_requests r JOIN memos m ON m.id=r.memo_id WHERE m.scope=? AND m.namespace=? ORDER BY r.created_at,r.id',(src['scope'],ns))]
-    return {'source':src,'categories':[category_dto(r) for r in categories],'memos':[memo_dto(db,r) for r in memos],'attachments':attachments,'users':users_for(db,memos,categories),'focus':collections.read(db,user_id,'focus'),'focused_records':collections.active(db,user_id),'category_order':collections.read(db,user_id,'category_order'),'deletion_requests':requests,'messages':events.messages(db,user_id)}
+    return {'source':src,'categories':[category_dto(r) for r in categories],'memos':[memo_dto(db,r,viewer_id=user_id) for r in memos],'attachments':attachments,'users':users_for(db,memos,categories),'focus':collections.read(db,user_id,'focus'),'focused_records':collections.active(db,user_id),'category_order':collections.read(db,user_id,'category_order'),'deletion_requests':requests,'messages':events.messages(db,user_id)}
 
 
 def detail(db,user_id,memo_id):
     row=require_record(db,user_id,memo_id)
     cats=[require_record(db,user_id,row['category_id'],category=True)] if row['category_id'] else []
-    return {'source':source(db,user_id),'memo':memo_dto(db,row),'attachments':[attachment_meta(r) for r in db.execute("SELECT * FROM memo_attachments WHERE memo_id=? AND state!='deleted' ORDER BY id",(memo_id,))],'users':users_for(db,[row],cats)}
+    return {'source':source(db,user_id),'memo':memo_dto(db,row,viewer_id=user_id),'attachments':[attachment_meta(r) for r in db.execute("SELECT * FROM memo_attachments WHERE memo_id=? AND state!='deleted' ORDER BY id",(memo_id,))],'users':users_for(db,[row],cats)}
 
 
 def parse(model,data):
@@ -226,6 +245,7 @@ def apply_record(db,user_id,body,src):
             db.execute('INSERT INTO memos(id,scope,namespace,author_id,updated_by,category_id,title,body_markdown,version,created_at,updated_at,kind,schedule_json,reminders_json,recurrence_json) VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)',(entity_id,src['scope'],ns,user_id,user_id,data['category_id'],data['title'],data['body_markdown'],now,now,data['kind'],schedule,json.dumps(data['reminders']),recurrence))
         else:
             db.execute('UPDATE memos SET category_id=?,title=?,body_markdown=?,kind=?,schedule_json=?,reminders_json=?,recurrence_json=?,updated_by=?,version=version+1,updated_at=? WHERE id=?',(data['category_id'],data['title'],data['body_markdown'],data['kind'],schedule,json.dumps(data['reminders']),recurrence,user_id,now,entity_id))
+        rotation.configure(db,entity_id,src,data,'rotation_first_id' in body.data,now,creating=kind=='create')
         if existing:
             from .lifecycle import state,save
             lifecycle=state(existing);changed=False
@@ -279,7 +299,7 @@ def apply_record(db,user_id,body,src):
                 effective={r['id']:rule_effective_at(db,record,r) for r in record['reminders']}
                 slot=next((item for item in reminder_instances(record,instant.date(),instant.date(),effective,include_completed=True) if item['occurrence_at']==key),None)
                 if slot is None:fail('invalid_occurrence',422)
-        elif data.get('occurrence_date') and len(record['reminders'])>1:
+        elif data.get('occurrence_date') and (len(record['reminders'])>1 or record.get('rotation')):
             from datetime import date
             from .calendar import reminder_instances,reminder_time
             from .events import rule_effective_at
@@ -309,6 +329,8 @@ def apply_record(db,user_id,body,src):
         desired=data['completed'] if kind=='complete' else data['archived']
         if slot:
             entries=lifecycle.setdefault('reminder_occurrences',{});previous=entries.get(slot['occurrence_at'],{})
+            if kind=='complete' and desired and not previous.get('completed'):
+                rotation.advance(db,record,slot['occurrence_at'],now)
             entries[slot['occurrence_at']]={'reminder_id':slot['reminder_id'],'archived_at':(previous.get('archived_at') or now) if desired else None,
                                          'completed':desired if kind=='complete' else previous.get('completed',False) if desired else False}
         elif occurrence:

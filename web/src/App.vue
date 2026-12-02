@@ -15,7 +15,7 @@ import type { NotificationIntent } from './notificationLinks'
 import { resumeReviewedBlob } from './resumeReviewedBlob'
 import ModuleSyncIssues from './ModuleSyncIssues.vue'
 import type { ModuleIssue, ModuleIssueAction } from './moduleIssues'
-import { messageOccurrenceAt } from './memos/domain'
+import { completionScope, messageOccurrenceAt } from './memos/domain'
 import MessageInbox from './memos/MessageInbox.vue'
 import MemosWorkspace from './memos/MemosWorkspace.vue'
 import HomeMemoQuickActions from './memos/HomeMemoQuickActions.vue'
@@ -23,7 +23,7 @@ import { reminderCalendarViews } from './memos/reminderCalendar'
 import MemoMarkdown from './memos/MemoMarkdown.vue'
 import { memoApi } from './memos/transport'
 import { prepareMemoFiles, verifyMemoDownload } from './memos/files'
-import { memoRecordViews } from './memos/view'
+import { homeMemoRecordViews, memoRecordViews } from './memos/view'
 import { copyDraft } from './memos/types'
 import type { MemoCategoryCommand, MemoCommandResult, MemoCompleteCommand, MemoDraft, MemoDraftChange, MemoSaveCommand, MemoCommandOrigin, MemoAttachmentView, MemoFocusCommand, MemoOperationCommand, MemoRecordView, MemoView } from './memos/types'
 import type { MemoMessage, MemoOperation, FocusTarget, MemoPartition } from './memos/domain'
@@ -31,6 +31,10 @@ import { api, apiWrites, ApiError, setRestoreId } from './api'
 import { AccountChanged, activePendingCount, frozenCount, LedgerStore, RestoreChanged } from './store'
 import { SyncEngine } from './sync'
 import FeedbackPanel from './FeedbackPanel.vue'
+import LifeSearch from './LifeSearch.vue'
+import ShoppingList from './ShoppingList.vue'
+import CalendarSubscription from './CalendarSubscription.vue'
+import type { LifeSearchResult } from './lifeSearch'
 import { accountSource, sameSource, sourceFor, sourceKey, sourceValid } from './sources'
 import { money, moneyInput, parseMoney } from './money'
 import Icon from './Icon.vue'
@@ -90,6 +94,7 @@ const memoDraft=computed(()=>account.value?.source?memoDrafts.value[sourceKey(ac
 const memoDirty=computed(()=>Object.values(memoDrafts.value).some(item=>memoFingerprint(item.draft)!==item.baseline))
 const memoCurrent=computed(()=>sameSource(account.value?.source,memoPartition.value?.source)?memoPartition.value:undefined)
 const memoViews=computed(()=>memoRecordViews(memoCurrent.value))
+const homeMemoViews=computed(()=>homeMemoRecordViews(memoCurrent.value,memoViews.value))
 const memoCalendarViews=computed(()=>reminderCalendarViews(memoCurrent.value,memoViews.value))
 const memoCategories=computed(()=>{const p=memoCurrent.value,order=p?.local_category_order?.category_ids??[];return p?.local_categories.map((category,index)=>({id:category.id,name:category.name,version:category.version,position:order.includes(category.id)?order.indexOf(category.id):order.length+index}))??[]})
 const memoMembers=computed(()=>account.value?.source?.scope==='shared'?account.value.family?.members??[]:account.value?[account.value.user]:[])
@@ -97,8 +102,8 @@ const focusedPlanTasks=computed<MemoView[]>(()=>{const snapshot=planSnapshot.val
 const memosWorkspaceRef=ref<{openTarget:(id:string,fromHome?:boolean,occurrenceAt?:string)=>boolean;openNew:(fromHome?:boolean)=>boolean;resetNavigation:()=>void;updateBlocked:boolean}>()
 const plansWorkspaceRef=ref<{openTarget:(id:string,fromHome?:boolean)=>boolean;openNew:(fromHome?:boolean)=>boolean;resetNavigation:()=>void;updateBlocked:boolean}>()
 async function homeNewMemo(){navigate('/memos');await nextTick();if(memoDraft.value){message.value='请先继续或取消未保存的备忘草稿。';return}memosWorkspaceRef.value?.openNew(true)}
-async function homeOpenMemo(item:MemoRecordView){if(item.kind==='memo'&&item.origin==='plan_task'){await openPlanTask(item.id);return}navigate('/memos');await nextTick();if(!memosWorkspaceRef.value?.openTarget(item.id,true))message.value='请先保存或取消当前备忘编辑。'}
-async function homeCompleteMemo(item:MemoRecordView){const source=account.value?.source;if(!source)return;if(item.kind==='memo'&&item.origin==='plan_task'){const result=await completePlanTask(item.id);if(result?.status==='error')message.value=result.error??'完成状态未保存，请重试。';return}await memoCompleted({request_id:crypto.randomUUID(),source:{...source},record_id:item.id,base_version:item.version,completed:true,...((item.recurrence||(item.reminders?.length??0)>1)&&item.current_occurrence_at?{occurrence_at:item.current_occurrence_at}:{})});if(memoResult.value?.status==='error')message.value=memoResult.value.error??'完成状态未保存，请重试。'}
+async function homeOpenMemo(item:MemoRecordView){if(item.kind==='memo'&&item.origin==='plan_task'){await openPlanTask(item.id);return}navigate('/memos');await nextTick();if(!memosWorkspaceRef.value?.openTarget(item.id,true,completionScope(item)==='occurrence'?item.current_occurrence_at??undefined:undefined))message.value='请先保存或取消当前备忘编辑。'}
+async function homeCompleteMemo(item:MemoRecordView){const source=account.value?.source;if(!source)return;if(item.kind==='memo'&&item.origin==='plan_task'){const result=await completePlanTask(item.id);if(result?.status==='error')message.value=result.error??'完成状态未保存，请重试。';return}await memoCompleted({request_id:crypto.randomUUID(),source:{...source},record_id:item.id,base_version:item.version,completed:true,...(completionScope(item)==='occurrence'&&item.current_occurrence_at?{occurrence_at:item.current_occurrence_at}:{})});if(memoResult.value?.status==='error')message.value=memoResult.value.error??'完成状态未保存，请重试。'}
 async function homeQuickExpense(){navigate('/accounting');await nextTick();openForm(tab.value)}
 async function memoOperation(command:MemoOperationCommand){const id=userId.value,epoch=generation;if(!id||memoBusy.value)return;memoBusy.value=true;try{await store.memoSave(id,command.source,command.operation);await refresh();signal();if(id===userId.value&&epoch===generation)memoResult.value={request_id:command.request_id,source:command.source,status:'saved',record_id:command.operation.entity_id};void sync()}catch(error){if(id===userId.value&&epoch===generation)memoResult.value={request_id:command.request_id,source:command.source,status:'error',error:error instanceof Error?error.message:'未保存，输入保留。'}}finally{memoBusy.value=false}}
 function focusOperation(source:Source,target:FocusTarget,focused:boolean,requestId:string=crypto.randomUUID()):MemoOperation{const focus=memoPartition.value?.local_focus;if(!focus||!sameSource(memoPartition.value?.source,source))throw new Error('请先联网核对当前关注列表。');const targets=focus.targets.filter(t=>t.kind!==target.kind||t.id!==target.id);if(focused)targets.push(target);return{op_id:requestId,entity_type:'focus',entity_id:focus.id,kind:'update',base_version:focus.version,data:{targets}}}
@@ -116,7 +121,7 @@ async function memoSaved(command:MemoSaveCommand){
   if([...command.draft.title.trim()].length>200||new TextEncoder().encode(command.draft.body).length>200*1024)throw new Error('标题最多200字，正文最多200KB。')
   const recordId=command.draft.id??crypto.randomUUID(),files=await prepareMemoFiles(command.draft.attachments,command.source,recordId)
   const focus=memoPartition.value?.local_focus,wasFocused=focus?.targets.some(t=>t.kind==='memo'&&t.id===recordId)??false,following:MemoOperation[]=focus&&wasFocused!==command.draft.focused?[focusOperation(command.source,{kind:'memo',id:recordId},command.draft.focused)]:[]
-  await store.lock(`${store.name}:identity`,()=>store.memoSave(id,command.source,{op_id:command.request_id,entity_type:'memo',entity_id:recordId,kind:command.draft.id?'update':'create',base_version:command.draft.base_version,data:{kind:command.draft.kind,category_id:command.draft.category_id||null,title:command.draft.title.trim(),checklist_items:command.draft.checklist_items??[],...(command.draft.checklist_checks?.length?{checklist_checks:command.draft.checklist_checks,...(command.draft.checklist_occurrence_at?{checklist_occurrence_at:command.draft.checklist_occurrence_at}:{})}:{}),body_markdown:command.draft.body,attachments:files.manifest,schedule:command.draft.kind==='schedule'?{start_date:command.draft.start_date,end_date:command.draft.has_end?command.draft.end_date:null,start_time:command.draft.all_day?null:command.draft.start_time,end_time:command.draft.all_day||!command.draft.has_end?null:command.draft.end_time}:null,reminders:command.draft.reminders??[],recurrence:command.draft.recurrence?{...command.draft.recurrence,until:command.draft.recurrence.until||null}:null}},files.blobs,following))
+  await store.lock(`${store.name}:identity`,()=>store.memoSave(id,command.source,{op_id:command.request_id,entity_type:'memo',entity_id:recordId,kind:command.draft.id?'update':'create',base_version:command.draft.base_version,data:{kind:command.draft.kind,category_id:command.draft.category_id||null,title:command.draft.title.trim(),checklist_items:command.draft.checklist_items??[],...(command.draft.checklist_checks?.length?{checklist_checks:command.draft.checklist_checks,...(command.draft.checklist_occurrence_at?{checklist_occurrence_at:command.draft.checklist_occurrence_at}:{})}:{}),...('rotation_first_id' in command.draft ? {rotation_first_id:command.draft.rotation_first_id} : {}),body_markdown:command.draft.body,attachments:files.manifest,schedule:command.draft.kind==='schedule'?{start_date:command.draft.start_date,end_date:command.draft.has_end?command.draft.end_date:null,start_time:command.draft.all_day?null:command.draft.start_time,end_time:command.draft.all_day||!command.draft.has_end?null:command.draft.end_time}:null,reminders:command.draft.reminders??[],recurrence:command.draft.recurrence?{...command.draft.recurrence,until:command.draft.recurrence.until||null}:null}},files.blobs,following))
   await refresh();signal()
   if(id===userId.value&&epoch===generation&&sameSource(account.value?.source,command.source))memoResult.value={request_id:command.request_id,source:command.source,status:'saved',record_id:recordId}
   void sync()
@@ -139,6 +144,8 @@ const ready = ref(false)
 const serverUnsupported=ref(false)
 const locked = ref(false)
 const syncing = ref(false)
+const shoppingRefresh = ref(0)
+watch(syncing, (active) => { if (!active) shoppingRefresh.value++ })
 const syncOpen=ref(false)
 const syncTrigger=ref<HTMLButtonElement>()
 const networkOnline=ref(navigator.onLine)
@@ -183,7 +190,7 @@ function businessSource():Source{const source=account.value?.source;if(!source)t
 async function readCurrent(id:string,source=currentSource()){if(!source)throw new Error('尚未核对当前范围');return store.readProjection(id,source)}
 // Navigation never owns a store, sync engine, financial draft or image cache.
 const feedbackCount=ref<number>()
-watch([userId,()=>account.value?.restore_id],()=>{feedbackCount.value=undefined})
+watch(()=>account.value?.source&&sourceKey(account.value.source),()=>{feedbackCount.value=undefined})
 const route=ref<AppRoute>(parseAppRoute(window.location.hash))
 const inboxOpen=ref(false)
 const inboxMessages=ref<MemoMessage[]>([]),inboxIgnored=ref(false),inboxLoading=ref(false),inboxBusy=ref(false),inboxError=ref('')
@@ -287,9 +294,28 @@ function hashChanged(){
   closeAccountTools();bookPicker.value=false;inboxOpen.value=false
   void nextTick(()=>{
     if(visibleDialog()){focusDialog();return}
+    if(route.value==='/search')return
     const selector=route.value==='/home'?'.life-eyebrow':route.value==='/accounting'?'.accounting-heading h1':'.life-settings h1, .config-page-head h1, .config-page-head h2'
     Array.from(document.querySelectorAll<HTMLElement>(selector)).find(heading=>heading.getClientRects().length)?.focus()
   })
+}
+const searchBack = ref<AppRoute>('/home')
+function openLifeSearch(){
+  if(route.value!=='/search') searchBack.value=route.value
+  navigate('/search')
+}
+async function openSearchResult(result:LifeSearchResult){
+  if((result.kind==='memo'&&memoDraft.value) || (result.kind!=='memo'&&planDraft.value)){
+    message.value='请先保存或取消当前草稿，再打开搜索结果。'
+    return
+  }
+  const captured=account.value?.source
+  if(!captured)return
+  navigate(result.kind==='memo'?'/memos':'/plans')
+  await nextTick()
+  if(!sameSource(captured,account.value?.source))return
+  const opened=result.kind==='memo'?memosWorkspaceRef.value?.openTarget(result.id):plansWorkspaceRef.value?.openTarget(result.id)
+  if(!opened) message.value='这条记录暂时无法打开，请刷新后重试。'
 }
 function returnFromConfig(){navigate('/settings')}
 function openFinancialRequests(){navigate('/accounting');if(resumeParkedFinancialInput())return false;requestBoard.value=true;requestMessage.value='';return true}
@@ -1106,10 +1132,11 @@ onUnmounted(() => { clearActionFeedback();window.removeEventListener('keydown',s
 
 <template>
   <main :inert="loggingOut" class="app-shell" :class="{private:tab==='private'}">
-    <header class="life-header" :inert="shellBlocked" :class="{'life-header-auth':!account || locked,'life-header-home':route==='/home' && !!account && !locked}">
+    <header class="life-header" :inert="shellBlocked" :class="{'life-header-auth':!account || locked,'life-header-search':!!account?.source && !locked,'life-header-home':route==='/home' && !!account && !locked}">
       <div class="life-brand-group"><a class="life-brand" href="#/home" aria-label="同在首页并刷新" @click.prevent="homeAndRefresh"><img class="life-brand-mark" src="/icon.svg" alt="" aria-hidden="true"><span class="life-brand-text"><span>同在</span><small class="life-version">v{{ appVersion }}</small></span></a><button v-if="account && !locked && syncNeedsAttention" ref="syncTrigger" class="life-sync" :class="{'is-syncing':syncing,'has-issue':!!syncProblem || syncSummary.issues.length>0 || syncSummary.frozen>0}" :aria-label="`同步状态：${syncStatus}，查看详情`" aria-haspopup="dialog" :aria-expanded="syncOpen" @click="syncOpen=true"><Icon :name="syncing?'sync':!networkOnline?'offline':syncProblem || syncSummary.issues.length || syncSummary.frozen?'warning':'sync'"/></button></div>
       <template v-if="account && !locked && !contextChanging">
         <button ref="scopeTrigger" class="life-context" @click="bookPicker=true" :aria-label="`当前使用范围：${scopeName}，切换范围`"><span><strong>{{ scopeName }}</strong><small>{{ tab==='shared'?'家庭模式':'私人模式' }}</small></span><Icon name="chevron"/></button>
+        <button v-if="account.source" type="button" class="life-search-trigger life-bell" aria-label="搜索备忘和计划" @click="openLifeSearch"><Icon name="search"/></button>
         <button ref="inboxTrigger" class="life-bell" @click="inboxOpen=true" :aria-label="`消息提醒，${homeMessageCount}项待处理`"><Icon name="bell"/><span v-if="homeMessageCount" class="life-badge">{{ homeMessageCount>99?'99+':homeMessageCount }}</span></button>
         <button ref="profileTrigger" class="life-avatar" @click="navigate('/settings')" :aria-label="`${account.user.display_name}的账号与设置`"><span>{{ account.user.display_name.slice(0,1) }}</span></button>
       </template>
@@ -1129,7 +1156,11 @@ onUnmounted(() => { clearActionFeedback();window.removeEventListener('keydown',s
     <div v-else :inert="shellBlocked">
       <section v-show="route==='/home'" class="life-home" aria-label="首页">
         <h1 class="sr-only" tabindex="-1">首页</h1>
-        <HomeMemoQuickActions :key="account.source?sourceKey(account.source):''" :records="[...memoViews,...focusedPlanTasks]" :categories="memoCategories" :writable="supported && !serverUnsupported && !!memoCurrent?.local_focus" :busy="memoBusy||planBusy" :scope-label="tab==='shared'?'记共同支出':'记私人支出'" @create="homeNewMemo" @open="homeOpenMemo" @complete="homeCompleteMemo" @expense="homeQuickExpense" />
+        <HomeMemoQuickActions :key="account.source?sourceKey(account.source):''" :records="[...homeMemoViews,...focusedPlanTasks]" :categories="memoCategories" :writable="supported && !serverUnsupported && !!memoCurrent?.local_focus" :busy="memoBusy||planBusy" :scope-label="tab==='shared'?'记共同支出':'记私人支出'" @create="homeNewMemo" @open="homeOpenMemo" @complete="homeCompleteMemo" @expense="homeQuickExpense">
+          <template #shopping>
+            <ShoppingList v-if="account.source?.scope==='shared'" :visible="route==='/home'" :source="account.source" :refresh-key="shoppingRefresh" :writable="supported && !serverUnsupported && networkOnline"/>
+          </template>
+        </HomeMemoQuickActions>
         <p class="life-eyebrow" tabindex="-1">生活工具</p>
         <nav class="life-modules" aria-label="生活工具">
           <a href="#/accounting" class="life-module"><span class="life-module-icon"><Icon name="wallet"/></span><strong>共同记账</strong><small>支出与复盘</small></a>
@@ -1150,12 +1181,20 @@ onUnmounted(() => { clearActionFeedback();window.removeEventListener('keydown',s
         <p v-if="logoutError" class="field-error" role="alert">{{ logoutError }}</p>
       </section>
       <ModuleSyncIssues v-if="route==='/plans'||route==='/memos'" :issues="currentModuleIssues.filter(issue=>issue.module===(route==='/plans'?'plan':'memo'))" :busy="moduleIssueBusy" @action="moduleIssueAction"/>
-      <PlansWorkspace ref="plansWorkspaceRef" v-if="account.source && planSnapshot" v-show="route==='/plans'" :key="`${userId}:${account.restore_id}`" :source="account.source" :scope-label="scopeName" :snapshot="planSnapshot" :initial-draft="planDraft" :writable="supported && !serverUnsupported" :error="planError" :result="planResult" :focused-task-ids="memoCurrent?.local_focus?.targets.filter(t=>t.kind==='plan_task').map(t=>t.id)??[]" @focus="planFocused" @ai-adopted="planAiAdopted" @back="navigate('/home')" @command="planCommand" @draft-change="planDraftChanged" @request-attachment="planAttachmentRequested"><template #markdown="{markdown}"><MemoMarkdown :markdown="markdown"/></template></PlansWorkspace>
-      <MemosWorkspace ref="memosWorkspaceRef" v-if="account.source" v-show="route==='/memos'" :key="`${userId}:${account.restore_id}`" :source="account.source" :scope-label="scopeName" :categories="memoCategories" :records="memoViews" :calendar-records="memoCalendarViews" @home-saved="navigate('/home')" :initial-draft="memoDraft" :writable="supported && !serverUnsupported" :error="memoError" :result="memoResult" :members="memoMembers" :deletion-requests="memoCurrent?.local_deletion_requests??[]" :focused-tasks="focusedPlanTasks" :focus-enabled="!!memoCurrent?.local_focus" :calendar-loading="calendarLoading" :calendar-error="calendarError" @calendar-month="memoCalendarMonth" schedule-enabled @focus="memoFocused" @operation="memoOperation" @open-plan-task="openPlanTask" @complete-plan-task="completePlanTask" @reorder-focus="memoReorderFocus" @reorder-categories="memoReorderCategories" @back="navigate('/home')" @save="memoSaved" @complete="memoCompleted" @create-category="memoCategoryCreated" @draft-change="memoDraftChanged" @request-attachment="memoAttachmentRequested"><template #markdown="{markdown}"><MemoMarkdown :markdown="markdown"/></template></MemosWorkspace>
-      <FeedbackPanel v-if="account.restore_id && (route==='/settings'||route==='/settings/feedback')" :key="userId+':'+account.restore_id" :origin="accountSource(account)" :open="route==='/settings/feedback'" @count="feedbackCount=$event" @close="returnFromConfig"/>
+      <PlansWorkspace ref="plansWorkspaceRef" v-if="account.source && planSnapshot" v-show="route==='/plans'" :key="`${userId}:${account.restore_id}`" :source="account.source" :scope-label="scopeName" :snapshot="planSnapshot" :server-snapshot="planPartition?.snapshot" :initial-draft="planDraft" :writable="supported && !serverUnsupported" :error="planError" :result="planResult" :focused-task-ids="memoCurrent?.local_focus?.targets.filter(t=>t.kind==='plan_task').map(t=>t.id)??[]" @focus="planFocused" @ai-adopted="planAiAdopted" @back="navigate('/home')" @command="planCommand" @draft-change="planDraftChanged" @request-attachment="planAttachmentRequested"><template #markdown="{markdown}"><MemoMarkdown :markdown="markdown"/></template></PlansWorkspace>
+      <MemosWorkspace ref="memosWorkspaceRef" v-if="account.source" v-show="route==='/memos'" :key="`${userId}:${account.restore_id}`" :source="account.source" :scope-label="scopeName" :categories="memoCategories" :records="memoViews" :calendar-records="memoCalendarViews" @home-saved="navigate('/home')" @refresh="sync" :initial-draft="memoDraft" :writable="supported && !serverUnsupported" :error="memoError" :result="memoResult" :members="memoMembers" :deletion-requests="memoCurrent?.local_deletion_requests??[]" :focused-tasks="focusedPlanTasks" :focus-enabled="!!memoCurrent?.local_focus" :calendar-loading="calendarLoading" :calendar-error="calendarError" @calendar-month="memoCalendarMonth" schedule-enabled @focus="memoFocused" @operation="memoOperation" @open-plan-task="openPlanTask" @complete-plan-task="completePlanTask" @reorder-focus="memoReorderFocus" @reorder-categories="memoReorderCategories" @back="navigate('/home')" @save="memoSaved" @complete="memoCompleted" @create-category="memoCategoryCreated" @draft-change="memoDraftChanged" @request-attachment="memoAttachmentRequested"><template #markdown="{markdown}"><MemoMarkdown :markdown="markdown"/></template></MemosWorkspace>
+      <LifeSearch v-if="route==='/search' && account.source" :key="sourceKey(account.source)" :source="account.source" :scope-label="scopeName" :memos="memoViews" :plans="planSnapshot" @open="openSearchResult" @back="navigate(searchBack)"/>
+      <FeedbackPanel v-if="account.source && (route==='/settings'||route==='/settings/feedback')" :key="sourceKey(account.source)" :origin="account.source" :scope-label="scopeName" :open="route==='/settings/feedback'" @count="feedbackCount=$event" @close="returnFromConfig"/>
       <AccountPanel v-if="route==='/settings/account'" :key="userId" :account="account" embedded @close="returnFromConfig" @restore-changed="sync" @unauthorized="locked=true"/>
       <FamilyPanel ref="familyPanelRef" :open-sequence="familyOpenSequence" v-show="route==='/settings/family'" :key="userId" :account="account" embedded :received="receivedInvites" :sent="sentInvites" :loading="invitesLoading" :initial-tab="familyInitialTab" @close="returnFromConfig" @changed="familyChanged" @metadata-changed="familyMetadataChanged" @restore-changed="sync" @refresh="checkFamilyAndInvites" @unauthorized="locked=true"/>
-      <DeviceNotifications v-if="route==='/settings/notifications'" :key="userId" :account="account" embedded @close="returnFromConfig" @restore-changed="sync" @unauthorized="locked=true"/>
+      <DeviceNotifications v-if="route==='/settings/notifications'" :key="userId" :account="account" embedded @close="returnFromConfig" @restore-changed="sync" @unauthorized="locked=true">
+        <template v-if="account.source && account.context" #calendar>
+          <nav class="settings-menu" aria-label="日历设置">
+            <a href="#/settings/calendar"><Icon name="calendar"/><span><strong>系统日历订阅</strong><small>在系统日历查看同在提醒</small></span><Icon name="next"/></a>
+          </nav>
+        </template>
+      </DeviceNotifications>
+      <CalendarSubscription v-if="route==='/settings/calendar' && account.source && account.context" :key="sourceKey(account.source)" :context="account.context" :initial-source="account.source" @close="navigate('/settings/notifications')"/>
       <section v-show="route==='/accounting'" class="financial-workspace" aria-label="共同记账工作区">
       <div v-if="financialNavigationPaused" class="draft-resume" role="status"><div><strong>有未完成的记账输入</strong><small>仍保留原范围与记录，尚未保存</small></div><button class="text-button" @click="resumeFinancialNavigation">继续编辑</button></div>
       <div class="accounting-heading"><h1 tabindex="-1">共同记账</h1><details ref="accountTools" class="account-tools" @keydown="financialMenuKeys"><summary>更多<Icon name="chevron"/></summary><div class="account-tools-menu"><button @click="closeAccountTools();openCategoryManager()">分类管理</button><button @click="closeAccountTools();openFinancialRequests()">更正待办<span v-if="awaitingApproval" class="tool-pending">{{ awaitingApproval }} 项待我审批</span></button></div></details></div>

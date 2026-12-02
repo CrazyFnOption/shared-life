@@ -157,7 +157,9 @@ def create_app(
                 db.expected_restore = supplied
         if v2:
             request.state.source = {'user_id':user['id'],'restore_id':current['restore_id']}
-            account_domain = path.startswith('/api/v2/feedback/') or path == '/api/v2/feedback' or path in {'/api/context','/api/account/default-scope','/api/v2/families','/api/v2/push-subscriptions','/api/v2/push-subscriptions/check'} or (path == '/api/v2/family-invites' and request.method=='GET') or (path.startswith('/api/v2/family-invites/') and path.rsplit('/',1)[-1] in {'accept','reject'})
+            feedback_request = path == '/api/v2/feedback' or path.startswith('/api/v2/feedback/')
+            legacy_feedback = feedback_request and request.headers.get('x-scope') is None
+            account_domain = legacy_feedback or path in {'/api/context','/api/account/default-scope','/api/v2/families','/api/v2/push-subscriptions','/api/v2/push-subscriptions/check'} or (path == '/api/v2/family-invites' and request.method=='GET') or (path.startswith('/api/v2/family-invites/') and path.rsplit('/',1)[-1] in {'accept','reject'})
             if not account_domain:
                 scope = request.headers.get('x-scope')
                 fid = request.headers.get('x-family-id')
@@ -448,9 +450,23 @@ def create_app(
 
     @app.get("/api/v2/feedback")
     def feedback_list(db: Database, user: ExpectedUser):
-        return [dict(row) for row in db.execute(
-            "SELECT id,body,completed_at FROM feedback WHERE owner_id=? ORDER BY created_at DESC,id",
-            (user['id'],))]
+        db.execute('BEGIN')
+        family_id = families.check_context(db,user['id'])
+        if family_id is None:
+            audience = 'f.family_id IS NULL AND f.owner_id=?'
+            key = user['id']
+        else:
+            audience = 'f.family_id=?'
+            key = family_id
+        items = [dict(row) for row in db.execute(
+            f"""SELECT f.id,f.body,f.completed_at,f.owner_id AS author_id,u.display_name AS author_name
+                FROM feedback f JOIN users u ON u.id=f.owner_id
+                WHERE {audience} ORDER BY f.created_at DESC,f.id,f.owner_id""",
+            (key,))]
+        for item in items:
+            item['can_complete'] = item['author_id'] == user['id']
+        db.commit()
+        return items
 
     @app.post("/api/v2/feedback", status_code=204)
     def create_feedback(body: FeedbackInput, db: Database, user: ExpectedUser):
@@ -458,15 +474,24 @@ def create_app(
         if not content:
             raise HTTPException(422)
         db.execute('BEGIN IMMEDIATE')
-        db.execute("INSERT INTO feedback(owner_id,id,body,created_at) VALUES(?,?,?,?) ON CONFLICT(owner_id,id) DO NOTHING",
-                   (user['id'],str(body.id),content,datetime.now(UTC).isoformat()))
+        family_id = families.check_context(db,user['id'])
+        existing = db.execute("SELECT family_id,body FROM feedback WHERE owner_id=? AND id=?",
+                              (user['id'],str(body.id))).fetchone()
+        if existing:
+            if existing['family_id'] != family_id or existing['body'] != content:
+                raise HTTPException(409, detail={'code':'feedback_id_reused'})
+        else:
+            db.execute("INSERT INTO feedback(owner_id,id,body,created_at,family_id) VALUES(?,?,?,?,?)",
+                       (user['id'],str(body.id),content,datetime.now(UTC).isoformat(),family_id))
         db.commit()
 
     @app.post("/api/v2/feedback/{item_id}/complete", status_code=204)
     def complete_feedback(item_id: UUID, db: Database, user: ExpectedUser):
         db.execute('BEGIN IMMEDIATE')
-        result = db.execute("UPDATE feedback SET completed_at=coalesce(completed_at,?) WHERE owner_id=? AND id=?",
-                            (datetime.now(UTC).isoformat(),user['id'],str(item_id)))
+        family_id = families.check_context(db,user['id'])
+        result = db.execute("""UPDATE feedback SET completed_at=coalesce(completed_at,?)
+                               WHERE owner_id=? AND id=? AND family_id IS ?""",
+                            (datetime.now(UTC).isoformat(),user['id'],str(item_id),family_id))
         if not result.rowcount:
             raise HTTPException(404)
         db.commit()
@@ -549,6 +574,10 @@ def create_app(
             app.add_api_route('/api/v2/'+route.path[len('/api/'):],route.endpoint,methods=sorted(route.methods),status_code=route.status_code)
     from server.memos.api import register_routes as register_memos
     register_memos(app,Database,ExpectedUser)
+    from server.household.shopping import register_routes as register_shopping
+    register_shopping(app,Database,ExpectedUser)
+    from server.household.calendar_feed import register_routes as register_calendar_feed
+    register_calendar_feed(app,Database,ExpectedUser)
     from server.plans.routes import register_routes as register_plans
     register_plans(app,Database,ExpectedUser)
     from server.ai.routes import register_routes as register_ai

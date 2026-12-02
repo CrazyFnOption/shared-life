@@ -61,7 +61,9 @@ def to_v1(path):
             if db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
                 raise ValueError('Cannot downgrade a fixture with new-module data')
         db.execute('BEGIN IMMEDIATE')
-        for table in extra_tables:
+        if 'shopping_items' in extra_tables:
+            db.execute('DROP TABLE shopping_items')
+        for table in extra_tables-{'shopping_items'}:
             db.execute(f'DROP TABLE {table}')
         db.execute('DROP INDEX family_members_active_family')
         db.execute('ALTER TABLE family_members RENAME TO fixture_members_v2')
@@ -72,7 +74,7 @@ def to_v1(path):
             for col in list(db.execute(f'PRAGMA table_info({table})')):
                 if col['name'] not in old_columns:
                     db.execute(f"ALTER TABLE {table} DROP COLUMN {col['name']}")
-        db.execute("DELETE FROM schema_migrations WHERE name IN ('multi-family-v2','memos-v1','plans-v1','memo-archive-v1','ai-v2','plan-bodies-v1','memo-actions-v1','feedback-v1')")
+        db.execute("DELETE FROM schema_migrations WHERE name IN ('multi-family-v2','memos-v1','plans-v1','memo-archive-v1','ai-v2','plan-bodies-v1','memo-actions-v1','feedback-v1','feedback-family-v1','household-workflows-v1','shopping-categories-v1','shopping-order-v1')")
         db.execute('PRAGMA user_version=0')
         db.commit()
 

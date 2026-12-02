@@ -56,8 +56,15 @@ def test_generate_save_reopen_delete_and_explicit_regenerate(setup):
     assert generate(c,h)['id']==replacement['id'];assert len(m.calls)==2
 
 
-def test_current_month_future_empty_and_source_permissions(setup):
+def test_current_month_future_empty_and_source_permissions(setup, monkeypatch):
     path,c,w,m,clock,a,b,p=setup;clock[0]=datetime(2026,11,13,12,tzinfo=UTC)
+    # The report view takes its own snapshot, separate from the worker's clock.
+    class ReportDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(reports, 'datetime', ReportDatetime)
     seed(c);submit(c,operation(occurred_at='2026-11-12T12:00:00+08:00'))
     submit(c,operation(occurred_at='2026-11-30T12:00:00+08:00',purpose='本月未来记录'))
     shared=source(c);private=source(c,'private')

@@ -1,7 +1,30 @@
-import type { MemoRecord, MemoRecurrence, MemoReminderOccurrence } from './domain'
+import type { PastMemoRotation, MemoRotation, MemoRecord, MemoRecurrence, MemoReminder, MemoReminderOccurrence } from './domain'
 import type { MemoOccurrence } from './calendarCache'
 
 const DAY=86400000
+
+// Server cutoffs carry six fractional digits, including a one-microsecond
+// boundary when a new configuration begins after an already due slot.
+function micros(value:string):number{
+ const fraction=value.match(/\.(\d+)/)?.[1]??''
+ return Date.parse(value)*1000+Number(fraction.padEnd(6,'0').slice(3,6))
+}
+export function rotationAt(record:{rotation?:MemoRotation;past_rotations?:PastMemoRotation[]}|undefined,original?:string|null){
+ if(!record||!original)return
+ const at=micros(original)
+ for(const past of record.past_rotations??[]){
+  if((micros(past.starts_at)<=at&&at<=micros(past.ends_at))||past.through.some(end=>micros(end)===at))return past
+ }
+ return record.rotation&&micros(record.rotation.starts_at)<=at?record.rotation:undefined
+}
+export function rotationOwner(rotation:MemoRotation|undefined,original?:string|null):string|undefined{
+ if(!rotation||rotation.suspended||!original)return
+ const at=micros(original)
+ return rotation.members[rotation.through.filter(cutoff=>micros(cutoff)<at).length%2]
+}
+export function isReminderRecipient(rule:MemoReminder,userId:string):boolean{
+ return rule.all_members||rule.recipient_ids.includes(userId)
+}
 export function occurrenceAt(value:string):string{
  const instant=Date.parse(value)
  return Number.isFinite(instant)?new Date(instant+8*3600000).toISOString().slice(0,19)+'+08:00':''
@@ -26,7 +49,7 @@ function plannedOn(rule:MemoRecurrence,day:string):boolean{
 /** Solar offline projection shares the stored rule; lunar dates use server cache. */
 export function reminderInstances(record:MemoRecord,now=Date.now(),cached:MemoOccurrence[]=[],effectiveFrom?:string):MemoOccurrence[]{
  const rule=record.recurrence
- if(rule?.calendar==='lunar')return cached.map(row=>({...row,occurrence_at:row.occurrence_at??occurrenceAt(`${row.date}T${row.start_time??'00:00'}:00+08:00`)}))
+ if(rule?.calendar==='lunar')return cachedReminderInstances(cached)
  const today=dayNumber(new Date(now+8*3600000).toISOString().slice(0,10))
  const span=rule?({daily:1,weekly:7,monthly:32,yearly:366}[rule.frequency]*(rule.interval+1)):0
  const earliest=rule?Math.max(dayNumber('1901-01-01'),today-span):dayNumber('1901-01-01')
@@ -50,16 +73,24 @@ export function reminderInstances(record:MemoRecord,now=Date.now(),cached:MemoOc
  }
  return rows.sort((a,b)=>a.occurrence_at!.localeCompare(b.occurrence_at!)||(a.reminder_id??'').localeCompare(b.reminder_id??''))
 }
-export function currentOccurrenceAt(record:MemoRecord,now=Date.now(),cached:MemoOccurrence[]=[],effectiveFrom?:string):string|null{
+function cachedReminderInstances(cached:MemoOccurrence[]):MemoOccurrence[]{
+ return cached.flatMap(row=>(row.reminder_ids??[row.reminder_id]).map(reminder_id=>({
+  ...row,reminder_id,occurrence_at:row.occurrence_at??occurrenceAt(`${row.date}T${row.start_time??'00:00'}:00+08:00`)
+ })))
+}
+export function currentOccurrenceAt(record:MemoRecord,now=Date.now(),cached:MemoOccurrence[]=[],effectiveFrom?:string,recipientRules?:ReadonlySet<string>):string|null{
  if(record.deleted||record.archived&&!record.completed||record.completed&&!record.recurrence)return null
  const finished=new Set((record.reminder_occurrences??[]).filter(row=>row.archived_at).map(row=>occurrenceAt(row.occurrence_at)))
- const confirmed=record.current_occurrence_at&&!finished.has(occurrenceAt(record.current_occurrence_at))?occurrenceAt(record.current_occurrence_at):null
  const today=new Date(now+8*3600000).toISOString().slice(0,10),latest=new Map<string,MemoOccurrence>(),future=new Map<string,MemoOccurrence>()
- const rows=reminderInstances(record,now,cached,effectiveFrom)
+ // Mixed-recipient recurring reminders need the server's rule activation bounds.
+ const rows=recipientRules&&record.recurrence?cachedReminderInstances(cached):reminderInstances(record,now,cached,effectiveFrom)
  // Completed lunar slots remain relevant even after the calendar hides them.
  if(record.recurrence?.calendar==='lunar')for(const slot of record.reminder_occurrences??[]){const at=occurrenceAt(slot.occurrence_at);rows.push({memo_id:record.id,record_version:record.version,date:at.slice(0,10),start_date:at.slice(0,10),end_date:null,start_time:at.slice(11,16),end_time:null,reminder_id:slot.reminder_id,occurrence_at:at})}
- rows.sort((a,b)=>(a.occurrence_at??'').localeCompare(b.occurrence_at??''))
- for(const row of rows){const id=row.reminder_id??'';if(row.date<=today)latest.set(id,row);else if(!future.has(id))future.set(id,row)}
+ const visible=recipientRules?rows.filter(row=>row.reminder_id&&recipientRules.has(row.reminder_id)):rows
+ const serverAt=occurrenceAt(record.current_occurrence_at??'')
+ const confirmed=serverAt&&!finished.has(serverAt)&&(!recipientRules||visible.some(row=>row.occurrence_at===serverAt))?serverAt:null
+ visible.sort((a,b)=>(a.occurrence_at??'').localeCompare(b.occurrence_at??''))
+ for(const row of visible){const id=row.reminder_id??'';if(row.date<=today)latest.set(id,row);else if(!future.has(id))future.set(id,row)}
  const candidates:MemoOccurrence[]=[]
  for(const[id,row]of latest){const candidate=finished.has(occurrenceAt(row.occurrence_at!))?future.get(id):row;if(candidate&&!finished.has(occurrenceAt(candidate.occurrence_at!)))candidates.push(candidate)}
  for(const[id,row]of future)if(!latest.has(id)&&!finished.has(occurrenceAt(row.occurrence_at!)))candidates.push(row)

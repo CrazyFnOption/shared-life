@@ -4,6 +4,7 @@ import json
 import hashlib
 from uuid import uuid5,NAMESPACE_URL
 from server.accounting import families
+from . import rotation
 from .calendar import ZONE,anchor,local_time,dates,reminder_time
 
 
@@ -35,9 +36,11 @@ def cancel_completed_events(db,memo_id,completed_at):
 
 def cancel_changed_events(db,record):
     rules={rule['id']:rule for rule in record['reminders']}
-    for row in db.execute("SELECT id,rule_id,rule_signature FROM memo_reminder_events WHERE memo_id=? AND status='ready'",(record['id'],)).fetchall():
+    for row in db.execute("SELECT id,rule_id,rule_signature,occurrence,user_id,nudged_at FROM memo_reminder_events WHERE memo_id=? AND status='ready'",(record['id'],)).fetchall():
         rule=rules.get(row['rule_id'])
-        if not rule or row['rule_signature']!=signature(rule,record['recurrence'],record['schedule']):
+        owner=rotation.recipient_for(db,record,row['occurrence'])
+        if (not rule or row['rule_signature']!=signature(rule,record['recurrence'],record['schedule'])
+                or owner is not None and owner!=row['user_id'] or owner is None and row['nudged_at']):
             db.execute("UPDATE memo_reminder_events SET status='cancelled' WHERE id=?",(row['id'],))
     from .notifications import cancel_invalid
     cancel_invalid(db,record['id'])
@@ -85,17 +88,27 @@ def generate(db,now,*,scope=None,namespace=None):
         for item in reminder_instances(record,today,today,effective):
             when=local_time(item['occurrence_at']);rule=by_id[item['reminder_id']]
             if when>now:continue
-            recipients=set(members) if rule['all_members'] else set(rule['recipient_ids'])
+            owner=rotation.recipient_for(db,record,item['occurrence_at'])
+            recipients={owner} if owner is not None else set(members) if rule['all_members'] else set(rule['recipient_ids'])
             for uid in sorted(recipients & members.keys()):
                 # Multiple selected month-days can clamp onto the same day.
                 if (when,uid) in seen:continue
                 seen.add((when,uid))
                 if db.execute('SELECT 1 FROM memo_reminder_events WHERE memo_id=? AND occurrence=? AND user_id=? AND source_restore_id=?',(row['id'],when.isoformat(),uid,restore)).fetchone():continue
                 if db.execute('SELECT 1 FROM memo_reminder_events WHERE memo_id=? AND occurrence=? AND source_restore_id=? AND delivery_revision>0',(row['id'],when.isoformat(),restore)).fetchone():continue
-                identity=str(uuid5(NAMESPACE_URL,f'shared-life:reminder:{restore}:{row["id"]}:{rule["id"]}:{when.isoformat()}:{uid}'))
-                db.execute("INSERT OR IGNORE INTO memo_reminder_events(id,memo_id,rule_id,occurrence,user_id,source_restore_id,scope,namespace,relation_epoch,record_version,rule_signature,created_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ready')",(identity,row['id'],rule['id'],when.isoformat(),uid,restore,row['scope'],row['namespace'],members[uid] or None,row['version'],signature(rule,recurrence,record['schedule']),now.isoformat()))
+                identity=insert_event(db,record,rule,when.isoformat(),uid,members[uid],restore,now)
                 from .notifications import enqueue
                 enqueue(db,identity,now.timestamp())
+
+
+def insert_event(db,record,rule,instant,uid,epoch,restore,now):
+    identity=str(uuid5(NAMESPACE_URL,f'shared-life:reminder:{restore}:{record["id"]}:{rule["id"]}:{instant}:{uid}'))
+    db.execute("""INSERT OR IGNORE INTO memo_reminder_events(id,memo_id,rule_id,occurrence,user_id,
+        source_restore_id,scope,namespace,relation_epoch,record_version,rule_signature,created_at,status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ready')""",
+        (identity,record['id'],rule['id'],instant,uid,restore,record['scope'],record['family_id'] or uid,
+         epoch or None,record['version'],signature(rule,record['recurrence'],record['schedule']),now.isoformat()))
+    return identity
 
 
 def message_identity(event):
@@ -155,12 +168,15 @@ def messages(db,user_id,*,include_ignored=False):
         recurrence=json.loads(row['recurrence_json']) if row['recurrence_json'] else None
         schedule=json.loads(row['schedule_json']) if row['schedule_json'] else None
         if row['rule_signature']!=signature(rule,recurrence,schedule):continue
+        owner=rotation.recipient_for(db,rotation.metadata(db,row['memo_id'],src['family_id']),row['occurrence'])
+        if owner is not None and owner!=user_id:continue
+        if owner is None and (row['nudged_at'] or not rule['all_members'] and user_id not in rule['recipient_ids']):continue
         from .lifecycle import event_is_archived
         if event_is_archived(row,row,rule):continue
         if local_time(row['delivery_at'] or row['occurrence'])>service.datetime.now(UTC):continue
         from .checklist import completion_scope
         record={'completed':bool(row['completed']),'reminders':json.loads(row['reminders_json']),'recurrence':recurrence}
-        result.append({'id':message_identity(row),'occurrence_at':row['occurrence'],'reminder_id':row['rule_id'],'record_version':row['version'],'is_recurring':bool(recurrence),'completion_scope':completion_scope(record),'delivery_at':row['delivery_at'] or row['occurrence'],'delivery_revision':row['delivery_revision'],'kind':'reminder','target_type':'memo','target_id':row['memo_id'],'record_id':row['memo_id'],'title':row['title'],'created_at':row['created_at'],'source':src})
+        result.append({'id':message_identity(row),'occurrence_at':row['occurrence'],'reminder_id':row['rule_id'],'record_version':row['version'],'is_recurring':bool(recurrence),'completion_scope':completion_scope(record),'delivery_at':row['delivery_at'] or row['occurrence'],'delivery_revision':row['delivery_revision'],'kind':'reminder','target_type':'memo','target_id':row['memo_id'],'record_id':row['memo_id'],'title':row['title'],'created_at':row['nudged_at'] or row['created_at'],'nudged':bool(row['nudged_at']),'source':src})
     for row in db.execute("SELECT r.*,m.title FROM memo_deletion_requests r JOIN memos m ON m.id=r.memo_id WHERE r.author_id=? AND r.status='pending' AND m.scope=? AND m.namespace=? AND m.deleted=0 AND m.version=r.target_version AND r.source_restore_id=?",(user_id,src['scope'],ns,src['restore_id'])):
         requester=families.relation(db,row['requester_id'],src['family_id']) if src['scope']=='shared' else None
         if not requester or requester['relation_epoch']!=row['requester_epoch'] or row['author_epoch']!=src['relation_epoch']:continue

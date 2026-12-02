@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { occurrenceLabel } from './reminderSlots'
+import { memoApi } from './transport'
+import { ApiError } from '../api'
+import { occurrenceLabel, rotationAt, rotationOwner } from './reminderSlots'
 import { sameSource, sourceKey } from '../sources'
 import { checklistView, completionScope } from './domain'
 import type { MemoDeletionRequest } from './domain'
@@ -21,7 +23,7 @@ import './memos.css'
 import './modern-memos.css'
 
 const props = withDefaults(defineProps<{ source: Source; scopeLabel: string; categories: MemoCategoryView[]; records: MemoRecordView[]; writable?: boolean; loading?: boolean; error?: string; result?: MemoCommandResult; scheduleEnabled?: boolean; focusEnabled?: boolean; initialDraft?: MemoDraft; members?: User[]; deletionRequests?: MemoDeletionRequest[]; focusedTasks?: MemoView[]; openTargetId?: string; calendarLoading?:boolean; calendarError?:string; calendarRecords?: ScheduleView[] }>(), { writable: false, loading: false, error: '', scheduleEnabled: false, focusEnabled: false, members: () => [], deletionRequests: () => [], focusedTasks: () => [] })
-const emit = defineEmits<{ back: []; 'home-saved': []; save: [command: MemoSaveCommand]; complete: [command: MemoCompleteCommand]; focus: [command: MemoFocusCommand]; 'create-category': [command: MemoCategoryCommand]; 'calendar-month':[month:string]; operation: [command: MemoOperationCommand]; 'open-plan-task': [id:string]; 'complete-plan-task': [id:string]; 'reorder-focus': [ids:string[]]; 'reorder-categories': [ids:string[]]; 'draft-change': [value: MemoDraftChange]; 'request-attachment': [value: MemoCommandOrigin & { record_id: string; attachment: MemoAttachmentView }] }>()
+const emit = defineEmits<{ back: []; refresh: []; 'home-saved': []; save: [command: MemoSaveCommand]; complete: [command: MemoCompleteCommand]; focus: [command: MemoFocusCommand]; 'create-category': [command: MemoCategoryCommand]; 'calendar-month':[month:string]; operation: [command: MemoOperationCommand]; 'open-plan-task': [id:string]; 'complete-plan-task': [id:string]; 'reorder-focus': [ids:string[]]; 'reorder-categories': [ids:string[]]; 'draft-change': [value: MemoDraftChange]; 'request-attachment': [value: MemoCommandOrigin & { record_id: string; attachment: MemoAttachmentView }] }>()
 type Screen = 'overview' | 'category' | 'detail' | 'editor'
 const screen = ref<Screen>('overview')
 const previous = ref<Screen>('overview')
@@ -89,6 +91,29 @@ const detailReminder = computed(() => {
   if (!original) return null
   return item?.snoozed_occurrences?.find(row => Date.parse(row.occurrence_at) === Date.parse(original))?.delivery_at ?? original
 })
+const nudgeBusy=ref(false)
+const recentlyNudged=ref('')
+const slotKey=computed(()=>record.value?.occurrence_at??record.value?.current_occurrence_at)
+const detailRotation=computed(()=>rotationAt(record.value,slotKey.value))
+const assignee=computed(()=>rotationOwner(detailRotation.value,slotKey.value))
+const memberName=(id:string)=>props.members.find(member=>member.id===id)?.display_name??'原成员'
+const nudgeKey=computed(()=>JSON.stringify([sourceKey(props.source),record.value?.id,slotKey.value]))
+const alreadyNudged=computed(()=>recentlyNudged.value===nudgeKey.value||detailRotation.value?.nudged.includes(slotKey.value??''))
+async function nudgePartner(){
+ const item=record.value,at=slotKey.value,source={...props.source},key=nudgeKey.value
+ if(!item||!at||nudgeBusy.value||alreadyNudged.value)return
+ if(!navigator.onLine){operationError.value='请联网后提醒对方。';return}
+ nudgeBusy.value=true;operationError.value=''
+ try{
+  const response=await memoApi.nudge(source,item.id,item.version,at)
+  if(!sameSource(response.source,source)||!sameSource(source,props.source))return
+  recentlyNudged.value=key;emit('refresh')
+ }catch(error){
+  if(!sameSource(source,props.source))return
+  operationError.value=error instanceof ApiError&&error.code==='automation_paused'?'家庭提醒已暂停。':'提醒尚未确认，请刷新后重试。'
+  emit('refresh')
+ }finally{nudgeBusy.value=false}
+}
 const recordBody=computed(()=>{const item=record.value;if(!item)return{body:'',tasks:[]};const selected=checklistView(item);return taskBody(item.body,item.checklist?.items??[],selected.items,selected.checked,!!item.archived)})
 function checkBody(itemId:string,checked:boolean){const item=record.value;if(!item)return;const key=checklistView(item).key;sendOperation('memo',item.id,item.version,'check_item',{item_id:itemId,checked,...(key!=='whole'?{occurrence_at:key}:{})})}
 const schedules = computed(() => props.calendarRecords ?? [])
@@ -123,7 +148,7 @@ function startEditor(item?: MemoRecordView) {
   editorSource.value = { ...props.source }
   const schedule = item?.kind === 'schedule' ? {...item,...item.series_schedule} : undefined
   const selected=item?checklistView(item):undefined,projected=item?taskBody(item.body,item.checklist?.items??[],selected!.items,selected!.checked):{body:'',tasks:[]}
-  editor.value = { source:{...props.source}, id: item?.id, base_version: item?.version ?? 0, kind: item?.kind ?? 'memo', title: item?.title ?? '', checklist_items:projected.tasks.map(({id,text})=>({id,text})),checklist_checked_ids:selected?[...selected.checked]:[],checklist_occurrence_at:selected&&selected.key!=='whole'?selected.key:undefined, body: projected.body, category_id: item?.category_id ?? '', focused: item?.focused ?? false, start_date: schedule?.start_date ?? selectedDay.value, end_date: schedule?.end_date ?? selectedDay.value, start_time: schedule?.start_time ?? '09:00', end_time: schedule?.end_time ?? '09:30', all_day: !schedule?.start_time, has_end: !!schedule?.end_date, attachments: item?.attachments.map(file => ({ ...file })) ?? [],reminders:item?.reminders?.map(r=>({...r,recipient_ids:[...r.recipient_ids]}))??[],recurrence:item?.recurrence?{...item.recurrence}:null }
+  editor.value = { source:{...props.source}, id: item?.id, rotation_first_id:item?.rotation?.members[0]??null, base_version: item?.version ?? 0, kind: item?.kind ?? 'memo', title: item?.title ?? '', checklist_items:projected.tasks.map(({id,text})=>({id,text})),checklist_checked_ids:selected?[...selected.checked]:[],checklist_occurrence_at:selected&&selected.key!=='whole'?selected.key:undefined, body: projected.body, category_id: item?.category_id ?? '', focused: item?.focused ?? false, start_date: schedule?.start_date ?? selectedDay.value, end_date: schedule?.end_date ?? selectedDay.value, start_time: schedule?.start_time ?? '09:00', end_time: schedule?.end_time ?? '09:30', all_day: !schedule?.start_time, has_end: !!schedule?.end_date, attachments: item?.attachments.map(file => ({ ...file })) ?? [],reminders:item?.reminders?.map(r=>({...r,recipient_ids:[...r.recipient_ids]}))??[],recurrence:item?.recurrence?{...item.recurrence}:null }
   emit('draft-change', { source: { ...editorSource.value }, draft: copyDraft(editor.value) })
   go('editor')
 }
@@ -232,6 +257,15 @@ watch(() => sourceKey(props.source), () => {
           <span>{{ record.occurrence_at ? '本次提醒' : '提醒时间' }}</span>
           <time :datetime="detailReminder">{{ occurrenceLabel(detailReminder) }}</time>
         </div>
+        <section v-if="detailRotation" class="memo-config-summary" aria-label="两人轮值">
+          <p class="memo-muted">两人轮值 · {{ detailRotation.members.map(memberName).join(' ↔ ') }}</p>
+          <p v-if="detailRotation.suspended" role="status">家庭成员已变动，轮值提醒已暂停。</p>
+          <template v-else>
+            <p v-if="record.rotation && record.completed && record.occurrence_at">下次轮到 <strong>{{ memberName(record.rotation.members[record.rotation.through.length%2]!) }}</strong></p>
+            <p v-else-if="assignee">本次轮到 <strong>{{ memberName(assignee) }}</strong></p>
+            <button v-if="writable && !record.pending && !record.archived && assignee && assignee!==source.user_id && detailReminder && Date.parse(detailReminder)<=Date.now()" type="button" class="memo-secondary" :disabled="nudgeBusy || alreadyNudged" @click="nudgePartner">{{ alreadyNudged?'已提醒对方':nudgeBusy?'正在提醒…':'提醒对方' }}</button>
+          </template>
+        </section>
         <section v-if="writable" class="memo-record-actions detail-actions" aria-label="备忘操作">
           <button type="button" class="memo-primary" :title="record.archived ? undefined : record.occurrence_at || completionScope(record) === 'occurrence' ? '仅完成本次提醒' : '完成后归档'" :disabled="!!pending" @click="complete(record)">{{ record.completed ? record.occurrence_at?'重新打开本次':'重新打开' : record.recurrence&&record.reminders?.length?'完成本次':'标记完成' }}</button>
           <details ref="moreActions" class="detail-more" @keydown.esc.stop="dismissMoreActions">
@@ -258,7 +292,7 @@ watch(() => sourceKey(props.source), () => {
           <summary>提醒设置</summary>
           <p v-for="delay in record.snoozed_occurrences" :key="delay.occurrence_at" class="memo-occurrence-label">{{ occurrenceLabel(delay.occurrence_at) }} · 已推后至 {{ occurrenceLabel(delay.delivery_at) }}</p>
           <ul v-if="record.reminders?.length">
-            <li v-for="reminder in record.reminders" :key="reminder.id">{{ reminder.mode==='relative'?`日程开始前 ${reminder.offset_minutes} 分钟`:reminder.at?new Date(reminder.at).toLocaleString('zh-CN'):'未指定时间' }} · {{ reminder.all_members?'家庭全员':reminder.recipient_ids.map(id=>members.find(m=>m.id===id)?.display_name??'原成员').join('、') }}</li>
+            <li v-for="reminder in record.reminders" :key="reminder.id">{{ reminder.mode==='relative'?`日程开始前 ${reminder.offset_minutes} 分钟`:reminder.at?new Date(reminder.at).toLocaleString('zh-CN'):'未指定时间' }} · {{ record.rotation?'两人轮值':reminder.all_members?'家庭全员':reminder.recipient_ids.map(id=>members.find(m=>m.id===id)?.display_name??'原成员').join('、') }}</li>
           </ul>
           <p v-if="record.recurrence" class="memo-muted">{{ record.recurrence.calendar==='lunar'?'农历':'公历' }} · 每 {{ record.recurrence.interval }} {{ ({daily:'天',weekly:'周',monthly:'月',yearly:'年'})[record.recurrence.frequency] }}<template v-if="record.recurrence.weekdays?.length"> · {{ record.recurrence.weekdays.map(day=>['周一','周二','周三','周四','周五','周六','周日'][day-1]).join('、') }}</template>
           <template v-if="record.recurrence.month_days?.length"> · {{ record.recurrence.month_days.join('、') }}号</template>
@@ -273,7 +307,7 @@ watch(() => sourceKey(props.source), () => {
         </div>
       </section>
     </article>
-      <MemoComposer v-else-if="screen === 'editor' && editor" :key="editorSource ? sourceKey(editorSource) + (editor.id ?? 'new') : 'editor'" :initial="editor" :categories="categories" :saving="pending?.action === 'save'" :error="operationError" :schedule-enabled="scheduleEnabled" :focus-enabled="focusEnabled" :members="members" :current-user-id="source.user_id" @save="save" @cancel="cancelEditor" @change="changeDraft" @create-category="showCategoryDialog" @request-attachment="attachmentRequest"><template #markdown="slotProps"><slot name="markdown" :markdown="slotProps.markdown"><p class="memo-plaintext">{{ slotProps.markdown || '还没有正文。' }}</p></slot></template></MemoComposer>
+      <MemoComposer v-else-if="screen === 'editor' && editor" :key="editorSource ? sourceKey(editorSource) + (editor.id ?? 'new') : 'editor'" :initial="editor" :family-scope="editorSource?.scope === 'shared'" :categories="categories" :saving="pending?.action === 'save'" :error="operationError" :schedule-enabled="scheduleEnabled" :focus-enabled="focusEnabled" :members="members" :current-user-id="source.user_id" @save="save" @cancel="cancelEditor" @change="changeDraft" @create-category="showCategoryDialog" @request-attachment="attachmentRequest"><template #markdown="slotProps"><slot name="markdown" :markdown="slotProps.markdown"><p class="memo-plaintext">{{ slotProps.markdown || '还没有正文。' }}</p></slot></template></MemoComposer>
       <p v-else class="memo-empty">记录不可用，请返回后刷新。</p>
     </main>
     <p class="memo-sr" role="status" aria-live="polite">{{ notice }}</p>

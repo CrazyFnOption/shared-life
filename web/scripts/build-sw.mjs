@@ -6,6 +6,8 @@ async function files(dir, prefix = '') {
   const result = []
   for (const entry of await readdir(dir,{withFileTypes:true})) {
     const relative = prefix + entry.name
+    // App/site association is fetched directly and must never be served from offline caches.
+    if (relative === '.well-known') continue
     if (entry.isDirectory()) result.push(...await files(join(dir,entry.name),relative+'/'))
     else if (entry.name !== 'sw.js') result.push('/'+relative)
   }
@@ -65,7 +67,8 @@ self.addEventListener('notificationclick', event => {
 });
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin ||
+      url.pathname.startsWith('/api/') || url.pathname.startsWith('/.well-known/')) return;
   if (event.request.mode === 'navigate') {
     event.respondWith((async () => {
       try { const response = await fetch(event.request); if (response.ok) return response; } catch {}

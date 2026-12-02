@@ -2,9 +2,9 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from './api'
 import Icon from './Icon.vue'
-import type { AccountSource } from './types'
+import type { Source } from './types'
 
-const props = defineProps<{origin:AccountSource;open:boolean}>()
+const props = defineProps<{origin:Source;scopeLabel:string;open:boolean}>()
 const emit = defineEmits<{count:[value:number|undefined];close:[]}>()
 const items = ref<Awaited<ReturnType<typeof api.feedback>>>([])
 const archived = ref(false)
@@ -39,8 +39,8 @@ async function submit(id?:string){
       await api.addFeedback(props.origin,requestId,body.value.trim())
       editing.value = false
     }
-    await load()
-  } catch { error.value='操作未确认，请重试' }
+    if(active) await load()
+  } catch { if(active) error.value='操作未确认，请重试' }
   finally { busy.value = false }
 }
 onMounted(load)
@@ -51,7 +51,7 @@ watch(()=>props.open,()=>{if(!busy.value) void load()})
   <section v-if="open" class="config-page config-panel feedback-panel" aria-labelledby="feedback-title">
     <header class="form-title config-page-head feedback-heading">
       <button type="button" class="config-back" @click="emit('close')"><Icon name="chevron"/>返回</button>
-      <p class="config-kicker">配置</p>
+      <p class="config-kicker">{{ scopeLabel }}</p>
       <h2 id="feedback-title" tabindex="-1">反馈</h2>
       <button v-if="!editing" type="button" class="primary" @click="start">＋ 新建</button>
     </header>
@@ -70,9 +70,12 @@ watch(()=>props.open,()=>{if(!busy.value) void load()})
     </nav>
     <p v-if="error" class="field-error" role="alert">{{ error }} <button class="text-button" @click="load">重新加载</button></p>
     <ul v-else-if="visible.length" class="feedback-list">
-      <li v-for="item in visible" :key="item.id">
-        <span>{{ item.body }}</span>
-        <button v-if="!archived" type="button" class="subtle" :disabled="busy" @click="submit(item.id)">完成</button>
+      <li v-for="item in visible" :key="item.author_id + ':' + item.id">
+        <div class="feedback-content">
+          <span>{{ item.body }}</span>
+          <small v-if="origin.scope==='shared'">{{ item.author_name }}</small>
+        </div>
+        <button v-if="!archived && item.can_complete" type="button" class="subtle" :disabled="busy" @click="submit(item.id)">完成</button>
       </li>
     </ul>
     <p v-else class="empty">{{ archived?'暂无已归档反馈':'暂无未完成的改进' }}</p>
@@ -95,6 +98,8 @@ watch(()=>props.open,()=>{if(!busy.value) void load()})
   padding: 16px 0;
   border-bottom: 1px solid var(--sl-line);
 }
-.feedback-list span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.feedback-content { min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.feedback-content span { white-space: pre-wrap; }
+.feedback-content small { color: var(--sl-muted); }
 .feedback-list button { flex: none; }
 </style>

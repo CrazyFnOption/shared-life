@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from server.accounting.db import connect
 from server.plans import service as plans
 from server.automation.providers import ProviderError
-from . import budget,proposals
+from . import budget,proposals,travel
 from .models import PlanningOutput,DraftItem
 
 MAX_PAYLOAD_BYTES=200_000
@@ -63,7 +63,7 @@ def _view(db,user,identity,provider):
                 normalized=DraftItem.model_validate({k:v for k,v in item.items() if k in DraftItem.model_fields}).model_dump(mode='json')
                 normalized.update(item,before={},after={k:normalized[k] for k in proposals.FIELDS[item['kind']]},blocked_reason=None)
             else:
-                normalized={k:v for k,v in item.items() if k!='snapshot'}
+                normalized={k:v for k,v in item.items() if k not in ('snapshot','travel_brief_hash')}
                 if item['operation']=='delete' and item['kind']=='task' and not item['adopted']:
                     task=next((t for t in ctx['tasks'] if t['id']==item['target_id']),None)
                     normalized['blocked_reason']='ai_draft_stale' if task is None else 'task_completed' if task['completed'] else 'creator_required' if task['author_id']!=user else None
@@ -80,7 +80,7 @@ def read(db,user,identity,provider):
     except BaseException:db.rollback();raise
 
 def send(db,user,identity,body,provider,db_path):
-    data=body.model_dump(mode='json');request_hash=digest(data);turn_id=str(uuid4());cost_id=None
+    data=body.model_dump(mode='json',exclude_none=True);request_hash=digest(data);turn_id=str(uuid4());cost_id=None
     db.execute('BEGIN IMMEDIATE')
     try:
         origin=plans.source(db,user);parent=record(db,user,identity);plans.assert_writable_parent(db,user,parent['kind'],parent)
@@ -100,10 +100,12 @@ def send(db,user,identity,body,provider,db_path):
                 reply=json.loads(turn['response_json'])
                 draft=db.execute('SELECT items_json FROM ai_drafts WHERE turn_id=?',(turn['id'],)).fetchone()
                 proposal=json.loads(draft['items_json']) if draft else reply.get('items',[])
-                history.append({'role':'assistant','author_name':'AI','content':reply['message'],'proposal':[{k:v for k,v in i.items() if k!='snapshot'} for i in proposal]})
+                history.append({'role':'assistant','author_name':'AI','content':reply['message'],'proposal':[{k:v for k,v in i.items() if k not in ('snapshot','travel_brief_hash')} for i in proposal]})
         assignable=[dict(r) for r in db.execute('SELECT id,display_name FROM users WHERE id=?',(user,))] if parent['scope']=='private' else [dict(r) for r in db.execute('SELECT u.id,u.display_name FROM users u JOIN family_members m ON m.user_id=u.id WHERE m.family_id=? AND m.active=1',(origin['family_id'],))]
-        record_keys=('id','kind','title','body_markdown','target_date','open_questions_markdown','version')
+        record_keys=('id','kind','title','body_markdown','target_date','open_questions_markdown','version','wish_kind')
         payload={'kind':'planning','record':{k:parent[k] for k in record_keys},'wish':{k:ctx['wish'][k] for k in record_keys} if ctx['wish'] else None,'plan':{k:ctx['plan'][k] for k in record_keys} if ctx['plan'] else None,'stages':ctx['stages'],'tasks':ctx['tasks'],'history':history,'content':body.content,'allow_web':body.allow_web,'assignable_users':assignable,'chosen_materials':metadata}
+        scope=travel.revision_scope(db,body,ctx,parent,origin)
+        if scope:payload['travel_day_revision']=scope['day']
         if len(plans.canonical(payload).encode())+sum(len(m['data']) for m in materials if m['mime_type']=='text/plain')>MAX_PAYLOAD_BYTES:plans.fail('ai_input_too_large',413)
         payload['materials']=materials
         error=None
@@ -135,12 +137,17 @@ def send(db,user,identity,body,provider,db_path):
         output=PlanningOutput.model_validate(raw).model_dump(mode='json')
         allowed={u['id'] for u in assignable}
         legacy=not any('operation' in i for i in raw.get('items',[]))
-        if legacy:
+        if scope:
+            output['items']=travel.capture_revision(output['items'],scope)
+            if scope['draft_items'] is None:output['items']=proposals.capture(output['items'],ctx,user,allowed)
+        elif legacy:
             keys={'id','kind','title','body_markdown','stage_key','assignee_ids','due_date'}
             output['items']=[{k:v for k,v in item.items() if k in keys} for item in output['items']]
             ids=[i['id'] for i in output['items']];stage_ids={i['id'] for i in output['items'] if i['kind']=='stage'}
             if len(ids)!=len(set(ids)) or any(i['kind'] not in {'stage','task'} or (i['kind']=='task' and i['stage_key'] not in stage_ids) or (i['kind']=='stage' and i['stage_key'] is not None) or not set(i['assignee_ids'])<=allowed for i in output['items']):raise ValueError('invalid_legacy')
         else:output['items']=proposals.capture(output['items'],ctx,user,allowed)
+        if output['items'] and not legacy and ctx['wish'] and ctx['wish']['wish_kind']=='未来旅行':
+            output['items'][0]['travel_brief_hash']=travel.brief_hash(ctx['wish'])
         sources=getattr(response,'sources',None) or (response.get('sources',[]) if isinstance(response,dict) else [])
         sources=[s for s in sources if isinstance(s,dict) and isinstance(s.get('url'),str) and s['url'].startswith(('https://','http://'))][:30] if body.allow_web else []
     except ProviderError as exc:
@@ -205,7 +212,8 @@ def adopt(db,user,identity,body):
             if old['record_id']!=identity or json.loads(old['source_json'])!=origin:plans.fail('plan_not_found',404)
             if old['request_hash']!=request_hash:plans.fail('op_id_reused')
             receipt=json.loads(old['receipt_json']);plans.require(db,user,'plan',receipt['plan_id']);db.commit();return {'source':origin,'receipt':receipt}
-        context_ids=proposals.context(db,user,parent)['ids'];placeholders=','.join('?' for _ in context_ids)
+        ctx=proposals.context(db,user,parent)
+        context_ids=ctx['ids'];placeholders=','.join('?' for _ in context_ids)
         draft=db.execute('SELECT d.*,t.source_json,t.status FROM ai_drafts d JOIN ai_turns t ON t.id=d.turn_id WHERE d.id=? AND d.record_id IN ('+placeholders+')',(str(body.draft_id),*context_ids)).fetchone()
         if not draft:plans.fail('ai_draft_not_found',404)
         if draft['status']!='ready' or json.loads(draft['source_json'])['restore_id']!=origin['restore_id']:plans.fail('ai_draft_stale')
@@ -223,6 +231,8 @@ def adopt(db,user,identity,body):
             plans.assert_writable_parent(db,user,'plan',target);plans.version(db,'plan',target,body.base_version)
         else:plans.version(db,parent['kind'],parent,body.base_version)
         items=json.loads(draft['items_json'])
+        if items and items[0].get('travel_brief_hash') and items[0]['travel_brief_hash']!=travel.brief_hash(ctx['wish']):
+            plans.fail('ai_draft_stale')
         if items and 'operation' in items[0]:
             receipt=proposals.adopt(db,user,parent,target,draft,items,body)
             db.execute('INSERT INTO ai_adoptions(user_id,op_id,record_id,request_hash,source_json,receipt_json) VALUES(?,?,?,?,?,?)',(user,str(body.op_id),identity,request_hash,plans.canonical(origin),plans.canonical(receipt)))

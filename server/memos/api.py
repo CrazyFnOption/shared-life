@@ -30,6 +30,12 @@ def register_routes(app,Database,ExpectedUser):
         db.execute('BEGIN')
         result=service.detail(db,user['id'],str(memo_id));db.commit();return result
 
+    @app.post('/api/v2/memos/records/{memo_id}/nudge')
+    def nudge(memo_id:UUID,body:models.NudgeData,db:Database,user:ExpectedUser):
+        from . import rotation
+        db.execute('BEGIN IMMEDIATE')
+        result=rotation.nudge(db,user['id'],str(memo_id),body,service.datetime.now(UTC));db.commit();return result
+
     @app.put('/api/v2/memos/records/{memo_id}/attachments/{attachment_id}')
     async def upload(memo_id:UUID,attachment_id:UUID,request:Request,db:Database,user:ExpectedUser):
         row=service.require_attachment(db,user['id'],str(memo_id),str(attachment_id))
@@ -68,7 +74,7 @@ def register_routes(app,Database,ExpectedUser):
             versions[row['id']]=row['version']
             record=service.memo_dto(db,row)
             effective={rule['id']:events.rule_effective_at(db,record,rule) for rule in record['reminders']}
-            items.extend(calendar.reminder_occurrences(record,from_date,to_date,effective))
+            items.extend(calendar.personal_occurrences(db,record,src,from_date,to_date,effective,effective_clock=False))
         items.sort(key=lambda r:(r['date'],r['start_time'] is not None,r['start_time'] or '',r['memo_id']))
         db.commit();return {'source':src,'occurrences':items,'versions':versions}
 
